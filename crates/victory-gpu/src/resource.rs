@@ -168,6 +168,10 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
+        // D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE (razda 75333d7).
+        2 => Swizzle::SW_64KB_D,
+        // D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+        3 => Swizzle::SW_64KB_S,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
@@ -1266,12 +1270,50 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// How many of the largest of `levels` levels of a `width` x `height`
+/// texture to leave out so that no side passes `max`; the last level stays.
+#[cfg(windows)]
+fn cap_skip(width: u64, height: u64, levels: u32, max: u64) -> u32 {
+    let mut skip = 0;
+    while skip + 1 < levels && (width >> skip > max || height >> skip > max) {
+        skip += 1;
+    }
+    skip
+}
+
+/// The largest levels a placed block-compressed texture's host copy leaves
+/// out so that no side passes `VICTORY_TEXTURE_MAX` texels (unset or 0:
+/// none). More textures fit in the card's room for textures, softer up
+/// close. After hexnomad e9428969 and RAZDA4A's `over_cap`, without their
+/// default that lowers the cap as the card fills: ours is always nearly
+/// full, so everything would be 256 and grow back whenever use dips. Other
+/// formats stay whole: R32 textures that R9G9B9E5 views alias among them.
+#[cfg(windows)]
+fn over_cap(desc: &ResourceDesc) -> u32 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    // Colour formats only: BC4/BC5 (79-84) hold normals, masks and data,
+    // often read at an explicit level, which a shortened copy would shift.
+    // And only with the views fitted to the copy (VICTORY_HELD_VIEW_FIT).
+    if max == 0
+        || !element(desc.format).is_some_and(|(_, block)| block == 4)
+        || (79..=84).contains(&desc.format)
+        || !crate::toggled!("VICTORY_HELD_VIEW_FIT")
+    {
+        return 0;
+    }
+    cap_skip(desc.width, u64::from(desc.height), u32::from(desc.mip_levels), max)
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
-/// host can have as a texture's level 0 ([`read_from`]; block-compressed
-/// formats in whole blocks).
+/// host can have as a texture's level 0 ([`read_from`], [`over_cap`];
+/// block-compressed formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    let first = first.max(over_cap(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1331,9 +1373,11 @@ static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec:
 
 /// Since the start: host copies made with a first level other than the
 /// title's, and their bytes; host copies replaced by one with more levels;
-/// bytes of title memory such copies' textures take whole.
+/// bytes of title memory such copies' textures take whole; of the copies,
+/// those that leave out levels a view shows ([`over_cap`]), and about the
+/// bytes left out.
 #[cfg(windows)]
-pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static HELD: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
@@ -1578,13 +1622,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
+        // Levels views show that the copy leaves out ([`over_cap`]).
+        let mut capped = 0;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+            // Level 0 when no view is known yet, so the cap holds for those too.
             let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
+            let first = if first == u32::MAX { 0 } else { first };
+            base = base_level(&r.desc, first);
+            capped = base.saturating_sub(first);
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -1617,6 +1664,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
+        }
+        if capped > 0 {
+            // About: each larger level is four times the one below it.
+            HELD[4].fetch_add(1, Relaxed);
+            HELD[5].fetch_add(host.bytes.saturating_mul((1u64 << (2 * capped.min(31))) - 1), Relaxed);
         }
         host.filled = fills(&r.desc);
         if host.filled {
@@ -2197,10 +2249,23 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            let (idle_ms, most) = crate::host::vram_keep(budget, used);
+            // (razda 0f87b48) Render targets alone can pass the keep share on
+            // an 8 GB card: never let filled world textures go below
+            // `texture_floor_bytes`, or the whole visible set goes and comes back late.
+            let most = if most == u64::MAX {
+                u64::MAX
+            } else {
+                let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+                most.min(filled.saturating_sub(texture_floor_bytes(Some(budget))))
+            };
+            (idle_ms, most)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    if most == 0 {
+        return;
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3089,15 +3154,16 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
+/// (address and description): for [`PLACED_TWINS`]. Diagnostics only, as
+/// its one reader (upstream 5b36758).
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`] (for the memory line of `copystat`).
@@ -3121,7 +3187,7 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// buffers, multi-plane textures, and layouts we cannot address.
 #[cfg(windows)]
 pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
@@ -3132,10 +3198,27 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    const R32_FLOAT: u32 = 41;
+    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+        use victory_formats::texture::RenderPipeConfig;
+        let pipes = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        plane.layout.configure_render_xor(pipes);
+    }
+    if !plane.layout.addressable() {
+        // Recording and waiting for a GPU copy cannot produce a CPU-visible
+        // plane if the console's address equation is unavailable.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(width = r.desc.width, height = r.desc.height,
+            format = r.desc.format, swizzle = plane.layout.desc.swizzle.0,
+            "a texture of a kind copied back (VICTORY_TEXTURE_BACK) is left alone: its console layout is not addressed here"));
         return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -3183,6 +3266,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
@@ -3193,6 +3277,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
@@ -3480,6 +3565,14 @@ mod tests {
     }
 
     #[test]
+    fn the_texture_cap_leaves_out_levels_above_it_but_never_the_last() {
+        assert_eq!(cap_skip(4096, 4096, 13, 1024), 2);
+        assert_eq!(cap_skip(2048, 1024, 12, 1024), 1);
+        assert_eq!(cap_skip(1024, 1024, 11, 1024), 0);
+        assert_eq!(cap_skip(4096, 4096, 2, 1024), 1);
+    }
+
+    #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
         // DXGI_FORMAT values: 60 R8_TYPELESS, 61 R8_UNORM, 62 R8_UINT,
         // 63 R8_SNORM, 64 R8_SINT, 65 A8_UNORM. The R8 typeless family is
@@ -3532,6 +3625,24 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn water_readback_requires_an_addressable_console_plane() {
+        for (swizzle, bias, supported) in [(0x105, 0, true), (0x11b, 0, true),
+            (0x11b, 256, false), (0x119, 0, false)] {
+            let desc = ResourceDesc { layout: swizzle, flags: 4, ..texture(256, 256, 41, 1) };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let mut r = std::ptr::null();
+            assert_eq!(create_at_address(std::ptr::null(), at as u64, &desc, 0,
+                std::ptr::null(), &PAGEABLE_IIDS[0], &mut r), object::S_OK);
+            let destination = title_texture(r).map(|(_, base, extent)| (base, extent));
+            assert_eq!(destination, supported.then_some((at, bytes)));
+            assert_eq!(resource_release(r), 0);
         }
     }
 

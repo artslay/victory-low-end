@@ -115,7 +115,10 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Card plans, our lists and descriptor slots given back
+    /// (`VICTORY_TELL_EARLY`: after the title is told).
+    pub(crate) const LISTS: usize = 26;
+    pub(crate) const COUNT: usize = 27;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -154,7 +157,7 @@ pub(crate) fn log(frames: f64) {
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
          {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
-         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
+         read-backs {:.2}, the title told {:.2}, lists {:.2} (VICTORY_TELL_EARLY={}: after the title is told), the rest {:.2}",
         u8::from(on()),
         threads(),
         ms(stat::GATHER),
@@ -170,6 +173,8 @@ pub(crate) fn log(frames: f64) {
         ms(stat::DONE),
         ms(stat::READ_BACKS),
         ms(stat::TOLD),
+        ms(stat::LISTS),
+        u8::from(crate::toggled!("VICTORY_TELL_EARLY")),
         ms(stat::REST),
     );
     tracing::info!(

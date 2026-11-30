@@ -1244,6 +1244,27 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+thread_local! {
+    /// Whether pixel programs translate for the console's sample mask ([`with_pixel_mask`]).
+    static PIXEL_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with pixel programs made for draws under the
+/// console's sample mask (`OMSetSampleMaskX`): each pixel whose position in
+/// its 2x2 quad has its bit clear in the dword the host sets
+/// ([`super::USER_PIXEL_MASK`]) is discarded at entry (a discard already
+/// keeps the host from writing depth early). The title fades between the
+/// levels of detail of an object this way: the old and the new one drawn
+/// with complementary masks, a quarter of each quad more every few frames.
+/// Host pipelines have no such per-draw mask, so the host draws these draws
+/// with this second translation, and every other draw with the first.
+pub fn with_pixel_mask<T>(f: impl FnOnce() -> T) -> T {
+    let before = PIXEL_MASK.replace(true);
+    let out = f();
+    PIXEL_MASK.set(before);
+    out
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -1996,7 +2017,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
+        for d in [a.dynamic, a.dynamic2].into_iter().flatten() {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
@@ -2539,6 +2560,9 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
+        if self.s.pixel && PIXEL_MASK.get() {
+            self.pixel_mask().map_err(|w| unsupported(0, w))?;
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -2780,6 +2804,56 @@ impl<'a> Lower<'a> {
             }
         };
         self.load_input(id, col)
+    }
+
+    /// The sample mask's test at entry ([`with_pixel_mask`]): the pixel's
+    /// place in its quad from `SV_Position` (an input the program is given
+    /// when its signature lacks one), its bit in the host's dword, and a
+    /// discard when it is clear.
+    fn pixel_mask(&mut self) -> Result<(), Why> {
+        if !self.s.inputs.iter().any(|e| e.kind == 3) {
+            let row = self
+                .s
+                .inputs
+                .iter()
+                .filter_map(|e| e.row)
+                .map(|r| r + 1)
+                .max()
+                .unwrap_or(0);
+            self.s.inputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            });
+        }
+        let entry = self.s.entry;
+        let mut quad = Vec::new();
+        for c in 0..2 {
+            let Val::I32(bits) = self.input(Input::Position(c)) else {
+                return Err("the pixel position for the sample mask");
+            };
+            let f = self.s.m.cast(entry, Cast::Bitcast, bits, self.s.t.f32);
+            let i = self.s.m.cast(entry, Cast::FpToUi, f, self.s.t.i32);
+            let one = self.s.m.i32(1);
+            quad.push(self.s.m.bin(entry, Bin::And, i, one));
+        }
+        let one = self.s.m.i32(1);
+        let y = self.s.m.bin(entry, Bin::Shl, quad[1], one);
+        let place = self.s.m.bin(entry, Bin::Or, quad[0], y);
+        let mask = self.host_word(RootType::Other(super::shader::USER_PIXEL_MASK), 0, 0);
+        let bit = self.s.m.bin(entry, Bin::LShr, mask, place);
+        let bit = self.s.m.bin(entry, Bin::And, bit, one);
+        let zero = self.s.m.i32(0);
+        let kill = self.s.m.cmp(entry, pred::EQ, bit, zero);
+        self.s.op(entry, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+        Ok(())
     }
 
     /// A component of a compute thread or group id, read in the entry block.
@@ -4294,7 +4368,7 @@ impl<'a> Lower<'a> {
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() && self.halves.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -4516,7 +4590,7 @@ impl<'a> Lower<'a> {
     /// This lane's bit of the mask `lo`, `hi` (wave64).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
         self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.exchange.is_some() {
+        let lane = if self.exchange.is_some() || self.halves.is_some() {
             self.console_lane()
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
@@ -6965,6 +7039,9 @@ impl<'a> Lower<'a> {
 
     /// `s_load_dword*` from the program's constant table.
     fn code_smem(&mut self, inst: &Inst, a: Address) -> Result<(), Why> {
+        if a.dynamic2.is_some() {
+            return Err("an address with two computed terms");
+        }
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -7365,10 +7442,14 @@ impl<'a> Lower<'a> {
     fn built_offset(&mut self, src: &Source) -> Result<(u32, Option<V>), Why> {
         match src {
             Source::Built { address, .. } => {
-                let mut x = match address.dynamic {
-                    Some(v) => Some(self.i32_of(v)?),
-                    None => None,
-                };
+                let mut x = None;
+                for term in [address.dynamic, address.dynamic2].into_iter().flatten() {
+                    let term = self.i32_of(term)?;
+                    x = Some(match x {
+                        Some(first) => self.s.m.bin(self.cur, Bin::Add, first, term),
+                        None => term,
+                    });
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
@@ -8575,16 +8656,15 @@ impl<'a> Lower<'a> {
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
-                let make_inf = {
-                    let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
-                    self.s.m.bin(c, Bin::Or, t, q_nan)
-                };
+                // Resolve zero and infinity operands before a NaN quotient (razda 262aa65).
+                let make_inf = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let r = self.s.m.select(c, make_zero, sign, signed_q);
+                let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
+                let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);

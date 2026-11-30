@@ -1,2 +1,6 @@
+# Series titles already need AVX2/FMA/BMI2; build for the Haswell this runs on.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=haswell"]
+
 [alias]
 xtask = "run --quiet --package xtask --"

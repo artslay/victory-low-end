@@ -20,6 +20,7 @@ tracing.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_Security",
     "Win32_Security_Cryptography",
@@ -35,8 +36,8 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# Diagnostics only: recording our own audio (`modules::audio::capture`).
-windows = { workspace = true, optional = true, features = [
+# D3D12 for FidelityFX; the audio features are for `modules::audio::capture` (diagnostics).
+windows = { workspace = true, features = ["Win32_Foundation","Win32_Graphics_Direct3D12","Win32_Graphics_Dxgi_Common",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -44,14 +45,14 @@ windows = { workspace = true, optional = true, features = [
     "Win32_System_Variant",
 ] }
 # `#[implement]` names it.
-windows-core = { workspace = true, optional = true }
+windows-core = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows", "dep:windows-core"]
+diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics"]
 
 [lints]
 workspace = true

@@ -1,3 +1,80 @@
+# Fork para PC fraco: quatro núcleos antigos e placa de 8 GB
+
+[English](README.md) | **Português**
+
+Este fork é para **PCs fracos**: processador antigo de quatro núcleos, placa de 8 GB e Windows 10. Parte do
+VI-BR-PORT e dos projetos creditados abaixo. Lá o limite muitas vezes era a placa; num 4C/8T é o
+**processador**, então quase todo o trabalho aqui tira tempo das threads da CPU.
+
+**Este repositório não contém arquivos nem recursos do jogo.** É preciso ter a sua própria cópia.
+[docs/asset-policy.md](docs/asset-policy.md) diz o que é permitido (assinaturas curtas) e a única exceção (as tabelas do formato BCPack).
+Nada aqui tem ligação com o desenvolvedor ou a editora do jogo, nem é aprovado por eles.
+
+## Medido
+
+Um PC: i7-4790 (4C/8T, 2014), RX 7600 8 GB, 32 GB de RAM, Windows 10 22H2. Mundo aberto, 1280x720
+ampliado para 1920x1080. Milissegundos de um quadro **renderizado**, pelo número de draws do quadro
+(ajuste robusto sobre as linhas de 5 segundos do log). Cada coluna é uma rodada só, num trajeto que
+muda: trate diferenças de poucos ms como ruído.
+
+| Draws no quadro | Antes | Depois, duas rodadas |
+|---|---|---|
+| 3.000 | 97 ms | 91 a 95 ms |
+| 5.000 | 115 ms | 104 a 109 ms |
+| 7.000 | 132 ms | 118 a 122 ms |
+| 9.000 | 150 ms | 131 a 136 ms |
+
+São cerca de 9 quadros renderizados por segundo no meio. A geração de quadros mostra cada um duas vezes
+(uns 17 a 19 na tela), mas os controles respondem no ritmo renderizado. **Dá para jogar, mas não é fluido**:
+20 na tela em toda cena é a meta, e ainda não foi atingida.
+
+## O que muda
+
+- Menos espera e disputa de travas nas threads que traduzem as listas do título, e buffers reaproveitados em vez de criados a cada quadro.
+- O trabalho do upscaler escrito na própria sequência da lista, sem o título esperar por ele.
+- Upscaler e geração de quadros do FidelityFX de PC (você fornece as DLLs da AMD).
+- Contador de fps que conta os quadros gerados (`VICTORY_FPS=1`, F3 esconde).
+- `scripts\play-low-end.cmd`: todos os ajustes da rodada medida num arquivo só.
+
+Quase tudo pode ser desligado por uma variável `VICTORY_*` para comparar.
+
+## Como rodar
+
+Precisa de um processador x86-64 com **AVX2** (a build mira o Haswell).
+
+```
+cargo build --release --locked -p victory
+scripts\play-low-end.cmd "C:\caminho\do\seu\jogo.exe"
+```
+
+Antes da primeira vez, coloque em `target\release`; nada disso está neste repositório:
+
+- `D3D12\D3D12Core.dll`, do pacote NuGet Microsoft.Direct3D.D3D12 **1.619.x**. Sem ele, toda chamada do Direct3D 12 falha.
+- `amd_fidelityfx_upscaler_dx12.dll` e `amd_fidelityfx_framegeneration_dx12.dll`, do FidelityFX SDK da AMD. Sem
+  a primeira, use `VICTORY_FSR_PC=0` no script.
+
+O log fica em `target\release\run.err.log`. Faça cópia dos seus saves antes.
+
+## Problemas conhecidos
+
+- Árvores e objetos pequenos aparecem de repente: os 8 GB enchem e as texturas esperam segundos na fila.
+- O uso de memória cresce: cerca de 22 GB de RAM nas sessões medidas. PCs de 16 GB não foram testados.
+- Ray tracing desligado; a luz indireta é uma estimativa.
+
+## Créditos
+
+GPL-3.0, como os projetos de origem; os autores mantêm seus direitos. Código ou ideias vieram de
+[VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT) (a base), VIctory e seus colaboradores (veja o histórico do git),
+[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+[RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN) e
+[victory-rdna4-0326](https://github.com/HexNomad23/victory-rdna4-0326), ScarlettPort (ZigZagBoi1 e colaboradores),
+[XCL](https://github.com/ivall/xcl), DoubleGhosty (export do Agility SDK), DexNom/VIctory e beloooo (FSR de PC),
+VIctory AMD (eikkapine) e avatarmanz. As definições do FidelityFX SDK são da AMD, sob licença MIT.
+
+---
+
+O resto desta página é o README do próprio VI-BR-PORT; os números e conselhos são do hardware dele, não deste fork.
+
 # VI-BR-PORT: a versão para placas de 8 GB
 
 [English](README.md) | **Português**

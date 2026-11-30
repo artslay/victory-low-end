@@ -149,7 +149,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
-fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -175,6 +175,38 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     drop(timed);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Work of ours at a place in a title list (the host's FidelityFX upscaling,
+/// `crate::external::record_later`): it is given the host list there, and
+/// what it binds is replaced before the title's next draw or dispatch.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) + Send>;
+
+/// Runs `work` at this place of title list `this`: with `VICTORY_THIN=1`
+/// when the list's calls are translated, in their order; otherwise now, as
+/// `crate::external::record` does. False if the list records nowhere.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    let Some(list) = thin::for_external(this) else { return false };
+    run_external(list, work);
+    true
+}
+
+/// [`external`]'s work on the list that records `this`'s calls.
+#[cfg(windows)]
+fn run_external(this: This, work: External) {
+    with_state(this, |host, state| {
+        work(host);
+        state.external_compute();
+    });
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1836,6 +1868,38 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     at
 }
 
+/// `OMSetSampleMaskX(mask)`: which samples of a 2x2 quad's pixels draws
+/// may write, 16 bits per pixel.
+/// Draws with a pixel shader under a mask that leaves pixels out take a
+/// pipeline whose pixel shader discards them (`State::pixel_mask`), by each
+/// pixel's sample 0 bit: host targets have one sample. The first mask that
+/// leaves samples out is logged.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if mask != u64::MAX && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            mask = format_args!("{mask:#018x}"),
+            on = sample_mask_on(),
+            "a sample mask that leaves samples out: masked draws discard those pixels (VICTORY_SAMPLE_MASK=0: drawn whole)"
+        );
+    }
+    if !sample_mask_on() {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+}
+
+/// `VICTORY_SAMPLE_MASK=0`: `OMSetSampleMaskX` is ignored as before, so
+/// draws under a mask draw every pixel ([`sample_mask_x`]).
+fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_none_or(|v| v != "0"))
+}
+
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
@@ -2108,6 +2172,7 @@ extern "system" fn execute_indirect(
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
+        unrun(args.first().map_or(0, |a| a[0]), Unrun::Signature);
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2139,6 +2204,74 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why the host did not run an indirect execution, for the split of the
+/// dropped ones on the 5 s line ([`unrun_line`]): about a third never run,
+/// mesh ones among them, and foliage or small props among those would show
+/// as pop-in.
+pub(crate) enum Unrun {
+    Signature,
+    RtSkin,
+    BvhInput,
+    Builder,
+    NoPipeline,
+    Mismatch,
+    Arguments,
+    Count,
+    NoSignature,
+    MeshOff,
+    Unbounded,
+    Unprepared,
+}
+/// [`Unrun`]'s names, in its order.
+const UNRUN: [&str; 12] = [
+    "signature or its buffers",
+    "ray-traced skin",
+    "BVH input",
+    "builder",
+    "no host pipeline",
+    "pipeline mismatch",
+    "arguments outside title buffers",
+    "count outside title buffers",
+    "no host signature",
+    "mesh switched off",
+    "not bounded",
+    "prepare failed",
+];
+/// Since the last [`unrun_line`], by [`Unrun`]: draws, dispatches, mesh
+/// dispatches.
+static UNRUN_BY_KIND: [[std::sync::atomic::AtomicU64; 3]; UNRUN.len()] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; UNRUN.len()];
+
+/// Counts an indirect execution of `kind` (PC numbering, or the console's
+/// single-pass dispatch, 105) that the host does not run; false.
+pub(crate) fn unrun(kind: u32, why: Unrun) -> bool {
+    let column = match kind {
+        2 | 105 => 1,
+        10 => 2,
+        _ => 0,
+    };
+    UNRUN_BY_KIND[why as usize][column].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    false
+}
+
+/// The dropped indirect executions per frame since the last call, by why,
+/// each as draws/dispatches/mesh dispatches: for the 5 s line.
+pub(crate) fn unrun_line(frames: f64) -> String {
+    let split: Vec<String> = UNRUN
+        .iter()
+        .zip(&UNRUN_BY_KIND)
+        .filter_map(|(why, counts)| {
+            let [draws, dispatches, mesh] = counts.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+            (draws + dispatches + mesh > 0.0).then(|| format!("{why} {draws:.1}/{dispatches:.1}/{mesh:.1}"))
+        })
+        .collect();
+    if split.is_empty() {
+        return String::new();
+    }
+    format!(" (draws/dispatches/mesh: {})", split.join(", "))
+}
+
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2651,12 +2784,10 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// `OMSetSampleMaskX(quad sample mask)`, from the title's state flush.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

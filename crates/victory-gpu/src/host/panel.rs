@@ -7,6 +7,9 @@
 //! box out of a buffer in the card's memory. Copied onto the swap chain's
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
+//!
+//! `VICTORY_FPS=1` (without `VICTORY_PANEL`) shows only the frame rate seen,
+//! counting the frames frame generation adds, in a one-line box.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +39,26 @@ const UPLOADS: usize = 4;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL") || crate::switch::on("VICTORY_FPS"))
+}
+
+/// Only the frame rate ([`fps_line`]): `VICTORY_FPS=1` without `VICTORY_PANEL`.
+fn compact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // (Tests paint the whole panel's layout, whatever the environment.)
+    *ON.get_or_init(|| !cfg!(test) && !crate::switch::on("VICTORY_PANEL"))
+}
+
+/// Characters in a line, and lines.
+fn layout() -> (u32, u32) {
+    if compact() { (24, 1) } else { (COLUMNS, LINES) }
+}
+
+/// The frame rate seen: with frame generation on, each frame of ours is
+/// shown twice (one generated between two of ours).
+fn fps_line(ms: f64) -> String {
+    let fps = 1e3 / ms.max(0.001);
+    if crate::framegen::active() { format!("FPS {:.1}  REAL {fps:.1} FG", 2.0 * fps) } else { format!("FPS {fps:.1}") }
 }
 
 /// Whether it is shown now.
@@ -108,8 +130,9 @@ const fn glyph(c: u8) -> [u8; 7] {
 }
 
 /// The box's size in pixels, a dot being `scale` of them each way.
-const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+fn size(scale: u32) -> (u32, u32) {
+    let (columns, lines) = layout();
+    ((columns * CELL.0 + 2 * RIM) * scale, (lines * CELL.1 + 2 * RIM) * scale)
 }
 
 /// Pixels to a dot for a picture that high: a 720-line screenshot of it
@@ -123,7 +146,7 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
     };
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
+    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= layout().0 {
         return false;
     }
     let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
@@ -177,7 +200,6 @@ const COUNTERS: usize = 11;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
@@ -189,7 +211,7 @@ impl Counters {
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
-            peek(C::RecordNs),
+            record_ns(),
             crate::draw::drawn(),
         ])
     }
@@ -205,11 +227,22 @@ impl Counters {
     }
 }
 
+/// Time recording the title's lists (diagnostics builds count it).
+fn record_ns() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    return crate::copystat::peek(crate::copystat::C::RecordNs);
+    #[cfg(not(feature = "diagnostics"))]
+    0
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    #[cfg(feature = "diagnostics")]
     let (working, private) = crate::copystat::process_memory();
+    #[cfg(not(feature = "diagnostics"))]
+    let (working, private) = (0, 0);
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     vec![
@@ -342,10 +375,16 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        self.lines = if compact() { vec![fps_line(ms)] } else { text(&c, ms, self.worst, cost, host) };
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
+    }
+
+    /// Whether [`Panel::draw`] would copy the box now.
+    pub(super) fn wants(&self) -> bool {
+        shown().load(Ordering::Relaxed) && !self.lines.is_empty() && !self.failed
     }
 
     /// Records the copy of the box onto `back`, a buffer of the swap chain of
@@ -358,11 +397,12 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if !self.wants() {
             return;
         }
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
@@ -461,6 +501,13 @@ mod tests {
             // Nothing past a line's end.
             assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
         }
+    }
+
+    #[test]
+    fn the_frame_rate_line_fits_and_reads() {
+        let line = fps_line(108.7);
+        assert_eq!(line, "FPS 9.2", "frame generation is off in tests");
+        assert!(line.len() <= 24 && line.bytes().all(|c| glyph(c) != glyph(b'#')), "every character has its picture");
     }
 
     #[test]

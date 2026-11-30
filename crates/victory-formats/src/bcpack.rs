@@ -744,10 +744,17 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// The channel rotation of a BC7 block's control word: only modes 4 and 5
+/// have one; elsewhere bits 3-4 are something else and, read as a rotation,
+/// swapped alpha with a colour channel (ScarlettPort 01d5cf9, VIctory #3111).
+fn rotation(ctrl: u16) -> usize {
+    if matches!(ctrl & 7, 4 | 5) { usize::from(ctrl >> 3 & 3) } else { 0 }
+}
+
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
 /// with the rotated channel.
 fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+    let (mode, rot) = (ctrl & 7, rotation(ctrl));
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -852,7 +859,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = usize::from(ctrl >> 3 & 3);
+    let rot = rotation(ctrl);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1163,6 +1170,18 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bc7_rotation_only_in_modes_4_and_5() {
+        use super::{bc7_precision, rotation};
+        for mode in 0u16..8 {
+            assert_eq!(rotation(mode | 2 << 3), if matches!(mode, 4 | 5) { 2 } else { 0 }, "mode {mode}");
+        }
+        // A mode without a rotation field keeps its precisions whatever bits 3-4 hold.
+        for mode in [0u16, 1, 2, 3, 6, 7] {
+            assert_eq!(bc7_precision(mode | 3 << 3), bc7_precision(mode), "mode {mode}");
+        }
+    }
+
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());

@@ -158,6 +158,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
+                if texture_back_order() {
+                    out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                        shadow: None,
+                        from,
+                        to,
+                        copy: false,
+                    }));
+                }
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
@@ -1151,6 +1159,25 @@ mod tests {
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
         assert!(holder(&writers, 104, 120).is_err());
+    }
+
+    /// A flight's shader textures reach title memory only when it lands
+    /// (`texback::land`), so no host copy holds those bytes before
+    /// (`VICTORY_TEXTURE_BACK_ORDER`).
+    #[test]
+    fn a_flights_texture_backs_are_in_no_host_copy() {
+        let items = [Late::Run(Flight {
+            number: 1,
+            fence: 1,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            own: None,
+            texture_back_ranges: vec![(0x1100, 0x1200)],
+        })];
+        let writers = writers(&items);
+        assert_eq!(holder(&writers, 0x1180, 0x1280).err(), Some("a read-back or a value behind a flight is written there"));
     }
 
     /// Reads are all before writes, between two buffers and within one, and

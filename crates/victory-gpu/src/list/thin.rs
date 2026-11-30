@@ -123,6 +123,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drop_external(&self.words);
         self.words.clear();
     }
 
@@ -263,9 +264,13 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
-/// call ([`in_order`]) and the microseconds the title waited before them.
+/// call ([`in_order`]) and the microseconds the title waited before them;
+/// lists handed to an outside library ([`for_external`], the FSR dispatch)
+/// and the microseconds the title waited there for their translation; work
+/// of ours written down in its place ([`put_external`]) and run at the call
+/// because its list was not written down.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -500,13 +505,38 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 }
 
 /// For the frame-rate line.
+
+    pub(crate) fn for_external(this: This) -> Option<This> {
+        if this.is_null() {
+            return None;
+        }
+        if super::host_list(this).is_some() {
+            return Some(this);
+        }
+        let front = front(this);
+        if front.closed {
+            return None;
+        }
+        front.hand_over();
+        let recording = front.recording.as_ref()?;
+        // Workers notify `moved` only for counted waiters (not when they clear
+        // `scheduled`), so wait as `caught_up` does: waiting on `scheduled`
+        // slept forever and the title's watchdog ended it 30 s later.
+        let began = std::time::Instant::now();
+        recording.caught_up();
+        STATS[6].fetch_add(1, Relaxed);
+        STATS[7].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let back = recording.back();
+        (!back.is_null()).then_some(back)
+    }
+
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); handed to an outside library {:.2}, the title waited {:.2} ms a frame for their translation; outside library work written down in its place {:.2}, run at the call {:.2} (VICTORY_EXTERNAL_LATER)",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -515,7 +545,11 @@ pub(crate) fn line(frames: f64) {
         s[4],
         s[4] * frames,
         s[5] / 1000.0,
-        in_order()
+        in_order(),
+        s[6],
+        s[7] / 1000.0,
+        s[8],
+        s[9]
     );
 }
 
@@ -607,6 +641,17 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SAMPLE_MASK put_sample_mask = super::sample_mask_x, (mask: u64);
+}
+
+/// `VICTORY_SAMPLE_MASK=0`: not written down (only logged), so the list
+/// replays no more calls than before.
+extern "system" fn sample_mask(this: This, mask: u64) {
+    if super::sample_mask_on() {
+        put_sample_mask(this, mask);
+    } else {
+        super::sample_mask_x(this, mask);
+    }
 }
 
 const fn after(n: u64) -> u64 {
@@ -629,6 +674,34 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// Work of ours (`super::external`), boxed.
+const EXTERNAL: u64 = after(17);
+
+/// Writes down work of ours at this place of title list `this`
+/// ([`super::external`]); gives it back if the list is not written down.
+pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+    let front = front(this);
+    if !wanted() || !on() || front.closed || front.recording.is_none() {
+        STATS[9].fetch_add(1, Relaxed);
+        return Err(work);
+    }
+    STATS[8].fetch_add(1, Relaxed);
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    Ok(())
+}
+
+/// Drops, unrun, the work of ours in words that are never translated.
+fn drop_external(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once.
+            drop(unsafe { Box::from_raw(stream[i + 1] as *mut super::External) });
+        }
+        i += 1 + len;
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -866,6 +939,15 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             held(uploads).push(block);
             continue;
         }
+        if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
+            // (A recording let go of drops it unrun.)
+            if !skip {
+                super::run_external(list, work);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
@@ -963,6 +1045,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }
@@ -1153,6 +1236,48 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// Work of ours written down in a stream is taken out of it once: run on
+    /// the list the stream is translated on, or dropped unrun when the
+    /// recording was let go of, there is no host list, or the words were
+    /// never handed over.
+    #[test]
+    fn external_work_is_taken_out_once() {
+        use std::sync::atomic::AtomicUsize;
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let make = || -> super::super::External {
+            let guard = Counted(dropped.clone());
+            let ran = ran.clone();
+            Box::new(move |_| {
+                let _kept = &guard;
+                ran.fetch_add(1, Relaxed);
+            })
+        };
+        let put = |f: &mut Front| f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        put(&mut f);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        put(&mut f);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!(super::translate(std::ptr::null(), &s, || true), (3, false));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
+        put(&mut f);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
+        // Reset or released before it was handed over.
+        put(&mut f);
+        drop(f);
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 4));
     }
 
     /// A view's record is the one at the call, also if its slot is written

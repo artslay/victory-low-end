@@ -72,8 +72,18 @@ pub(crate) struct Shader {
     /// ([`crate::capture::note_ped_read`]).
     #[cfg(all(windows, feature = "diagnostics"))]
     pub(crate) peds: bool,
+    /// One of the programs that only make the structure builder's input
+    /// geometry ([`bvh_input_skipped`]).
+    #[cfg(windows)]
+    pub(crate) bvh_input: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A pixel shader translated for draws under the console's sample mask
+    /// ([`Shader::masked`]).
+    #[cfg(windows)]
+    masked: bool,
+    #[cfg(windows)]
+    masked_twin: OnceLock<Arc<Shader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,9 +128,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                #[cfg(windows)]
+                bvh_input: stage == "compute" && BVH_INPUTS.contains(&hash.as_str()),
+                hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
@@ -130,6 +143,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 peds: stage == "pixel" && bytes.windows(14).any(|w| w == b"PS_DeferredPed"),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
             })
         })
         .clone()
@@ -159,7 +176,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.masked);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -198,6 +215,29 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// This pixel shader as translated for draws under the console's sample
+    /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
+    /// pipelines and the pipeline library (its hash ends in "-mask").
+    pub(crate) fn masked(&self) -> Arc<Shader> {
+        self.masked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: format!("{}-mask", self.hash),
+                    container: self.container.clone(),
+                    ambient: None,
+                    bakes: self.bakes,
+                    #[cfg(feature = "diagnostics")]
+                    peds: self.peds,
+                    bvh_input: self.bvh_input,
+                    translated: OnceLock::new(),
+                    masked: true,
+                    masked_twin: OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -208,7 +248,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -217,7 +257,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if masked {
+        crate::shader_cache::host_shader_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -323,6 +367,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// `CS_ScreenProbes_TraceRays*_BVH*` and the reflections'
 /// `CS_RaytraceVBuffer*`. Their `Fallback` and `Voxels` forms march through
 /// the title's voxels, not the structures, and light the picture: they run.
+/// The reflections' trace runs too ([`RayOnly::Reflect`]).
 ///
 /// The `bvh_skinning_smh` program `CSGenerateHairVB` makes the hair's geometry: once taken
 /// for the structures only, it also feeds the hair's shadow tiles, so it runs
@@ -338,8 +383,10 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::Resolve
     } else if has(b"CS_ScreenProbes_ActivateRays") {
         RayOnly::Activate
-    } else if (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH")) || (has(b"CS_RaytraceVBuffer") && !has(b"Voxels")) {
+    } else if has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH") {
         RayOnly::Trace
+    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") {
+        RayOnly::Reflect
     } else if has(b"CS_GenerateShadowMasks_Raytraced") || has(b"CS_RTShadowTrace") || has(b"CS_RaytraceShadows") {
         RayOnly::ShadowMask
     } else if has(b"CS_TransmissionVolumetrics_Tiled_") {
@@ -361,6 +408,8 @@ enum RayOnly {
     Resolve,
     Activate,
     Trace,
+    /// The reflections' trace (`CS_RaytraceVBuffer*`), which runs ([`skips_rt_skin`]).
+    Reflect,
     ShadowMask,
     /// Not for rays: the light in the water's volume, in tiles
     /// (`water_shading:CS_TransmissionVolumetrics_Tiled` and `_Tiled_LocalLights`), which
@@ -380,7 +429,7 @@ fn ray_programs_are_known_by_name() {
     assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."), RayOnly::Trace);
     assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."), RayOnly::No);
     assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."), RayOnly::No);
-    assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."), RayOnly::Trace);
+    assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_x\0.."), RayOnly::Reflect);
     assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."), RayOnly::No);
     assert_eq!(for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_5dc3b259_Wrapped\0.."), RayOnly::WaterLight);
     assert_eq!(for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_LocalLights_6f225b64_Wrapped\0.."), RayOnly::WaterLight);
@@ -392,7 +441,7 @@ fn ray_programs_are_known_by_name() {
 /// and nothing they could hit is there: every ray is a miss
 /// (`VICTORY_RT_MISS=1`) and the structure builder is off. Each kind runs
 /// anyway with its switch: `VICTORY_RT_SKIN=1`, `VICTORY_RT_RESOLVE=1`, `VICTORY_RT_TRACE=1`,
-/// `VICTORY_ACTIVATE_RAYS=1`.
+/// `VICTORY_ACTIVATE_RAYS=1`. The reflections' trace runs unless `VICTORY_RT_REFLECT=0`.
 #[cfg(windows)]
 pub(crate) fn skips_rt_skin(this: This) -> bool {
     fn off(switch: &str) -> bool {
@@ -405,6 +454,7 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
     static RESOLVE: OnceLock<bool> = OnceLock::new();
     static ACTIVATE: OnceLock<bool> = OnceLock::new();
     static TRACE: OnceLock<bool> = OnceLock::new();
+    static REFLECT: OnceLock<bool> = OnceLock::new();
     static SHADOW: OnceLock<bool> = OnceLock::new();
     static WATER: OnceLock<bool> = OnceLock::new();
     if this.is_null() {
@@ -421,6 +471,20 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
         RayOnly::Resolve => *RESOLVE.get_or_init(|| off("VICTORY_RT_RESOLVE")),
         RayOnly::Activate => *ACTIVATE.get_or_init(|| off("VICTORY_ACTIVATE_RAYS")),
         RayOnly::Trace => *TRACE.get_or_init(|| off("VICTORY_RT_TRACE")),
+        // The reflections' trace writes the buffer of what each reflected ray met, every
+        // frame. Left out, nothing writes it any more and the reflections show what it held
+        // from before: the sea a still mirror with the sun's glint on it, not the waves (seen on
+        // an RX 7600, run r2-lto of 28 Nov, the boat; the cause is read from the code, not yet
+        // proved by a run with it). With every ray a miss it costs next to
+        // nothing and each ray reaches the sky along the waves' own normals, as the reference
+        // forks have it. It runs unless `VICTORY_RT_REFLECT=0`.
+        RayOnly::Reflect => *REFLECT.get_or_init(|| {
+            let skip = std::env::var_os("VICTORY_RT_REFLECT").is_some_and(|v| v == "0") && off("VICTORY_RT_TRACE");
+            if !skip && victory_shader::emit::rt_miss() {
+                tracing::info!("the reflections' rays are traced, every one a miss that reaches the sky (VICTORY_RT_REFLECT=0 leaves them out)");
+            }
+            skip
+        }),
         // (opt-in while it is tried: `VICTORY_SKIP_RT_SHADOW=1`)
         RayOnly::ShadowMask => *SHADOW.get_or_init(|| {
             std::env::var_os("VICTORY_SKIP_RT_SHADOW").is_some_and(|v| v == "1") && off("VICTORY_RT_SHADOW")
@@ -437,6 +501,70 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
             victory_shader::emit::host_settings()[0] == 32 && std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0")
         }),
     }
+}
+
+/// The title's compute programs that skin, deform or unpack geometry for
+/// the ray-tracing structures only, by container hash
+/// (ZigZagBoi1/ScarlettPort 1cb880b):
+/// what they write is read by the structure builder's stages and by nothing
+/// else a frame runs (measured there: every draw and dispatch naming their
+/// output buffer was one of them).
+#[cfg(windows)]
+const BVH_INPUTS: [&str; 41] = [
+    "023439f44041b689", "1a77e876755eff12", "207bf7d2f14a87e6", "2cb480030989538a", "3cf39f4495b908d0",
+    "409e2cddc90b6d0d", "4518151afe8c6c09", "60b09004fef7f2f1", "64fe9fa3cb71d57f", "6b39336022e5e663",
+    "71ab19b0a4669299", "75bd00da58a1615c", "77edaab306206e9a", "81dc252c4d183e30", "822e62ded676ef45",
+    "827b309e779552d7", "82a2ad6d07417d36", "878933b499cfa14d", "8f9eb68d0c6dd5cf", "904e7a51e3fab26c",
+    "90a0692af4320129", "952fd529dd779b27", "96d1ef386a0ddcfb", "9db486cee396e315", "9ffcaff533995118",
+    "a567b9ef845fb680", "aff8936db59182b7", "b5a672a450b321e2", "b8e420aac4197681", "c7213dc64c67638b",
+    "c7aef9c89f12051f", "c968414adaaeb93d", "ca2c77616107b128", "cb90a66c7fe122aa", "cd34b8dd52ee5c0c",
+    "ced45910ad577dcb", "d28b4922384831fe", "d3022ba8427bc72c", "dd24ff46af3ae6ee", "e06a21f3cea46973",
+    "f16876929fa64f9f",
+];
+
+/// `VICTORY_BVH_INPUT_SKIP`: a dispatch of a [`BVH_INPUTS`] program is
+/// dropped while the structure builder does not run (it is off unless
+/// `VICTORY_BVH_BUILDER=1`): its output would only be read by the builder.
+/// On by default, `0` turns it off; also a live switch of `VICTORY_AB`.
+/// Programs [`for_rays`] already knows by name are left to
+/// [`skips_rt_skin`] and their own switches (the hair's geometry,
+/// `CSGenerateHairVB`, keeps running for the hair's shadow tiles).
+///
+/// Measured upstream on an RTX 3060 (in-session A/B, the cell at the start
+/// of the story): 45-90 dispatches a frame dropped, median frame 118-129 ->
+/// 82-83 ms, the picture the same. Every 256 frames a line says how many a
+/// frame it dropped here.
+#[cfg(windows)]
+pub(crate) fn bvh_input_skipped(this: This) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INPUT_SKIP").is_none_or(|v| v != "0"));
+    #[cfg(feature = "diagnostics")]
+    let on = crate::ab::pick("VICTORY_BVH_INPUT_SKIP").unwrap_or(on);
+    // Checked after the A/B pick: a running builder always gets its input.
+    static BUILDER: OnceLock<bool> = OnceLock::new();
+    if !on || this.is_null() || *BUILDER.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let p = pipeline(this);
+    if p.rt_only != RayOnly::No || !p.shaders.iter().any(|s| s.bvh_input) {
+        return false;
+    }
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    DROPPED.fetch_add(1, Relaxed);
+    let (frame, since) = (crate::frame::current(), SINCE.load(Relaxed));
+    if frame >= since + 256 && SINCE.compare_exchange(since, frame, Relaxed, Relaxed).is_ok() {
+        let n = DROPPED.swap(0, Relaxed);
+        // (The first count runs from the start, not over 256 frames.)
+        if since != 0 {
+            tracing::info!(
+                "VICTORY_BVH_INPUT_SKIP: {:.1} dispatches a frame of the structure builder's input programs dropped (the builder is off)",
+                n as f64 / (frame - since) as f64
+            );
+        }
+    }
+    true
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -471,12 +599,25 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the ray-tracing structure builder is on (`VICTORY_BVH_BUILDER=1`).
+pub fn bvh_builder_enabled() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Whether the title's calls into `XboxBvhBuilder.dll` that record builds,
+/// copies and rehydrations are dropped: the builder is off, so nothing reads
+/// what they would make (`VICTORY_BVH_SKIP_OFF=0`: forwarded). RAZDA4A-XEN 61678c50.
+pub fn skip_bvh_builder_rt_off() -> bool {
+    static SKIP_WHEN_OFF: OnceLock<bool> = OnceLock::new();
+    *SKIP_WHEN_OFF.get_or_init(|| std::env::var_os("VICTORY_BVH_SKIP_OFF").is_none_or(|v| v != "0")) && !bvh_builder_enabled()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !bvh_builder_enabled() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -564,6 +705,11 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for the console's
+    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
+    /// `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -607,6 +753,30 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The host pipeline of a title pipeline for a draw under the console's
+/// sample mask: its pixel shader discards the pixels the mask leaves out
+/// (`victory_shader::emit::with_pixel_mask`). `None` while it is being made
+/// (its first use starts that) or when there is none; the draw then takes
+/// [`host_pipeline`].
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = p
+        .masked
+        .get_or_init(|| {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
+            let mut shaders = p.shaders.clone();
+            shaders[ps] = shaders[ps].masked();
+            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+            Some(Arc::new(make::Pending::new(shaders, graphics)))
+        })
+        .as_ref()?;
+    make::made_or_start(masked)
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -762,6 +932,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         #[cfg(windows)]

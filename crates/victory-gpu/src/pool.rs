@@ -170,6 +170,9 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Bytes of its pieces taken and not given back (resting ones do not
+    /// count: a block whose textures just went is not one of the fullest).
+    held: u64,
 }
 
 struct Pool<B> {
@@ -180,21 +183,28 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
+    /// counted as empty ones so that no two threads make the same one.
+    making_ahead: usize,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, making_ahead: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    /// (The pools of the process are taken from with [`take_from`], which
+    /// makes blocks with their lock let go.)
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
+    #[cfg(test)]
     fn take_ripe(
         &mut self,
         len: u64,
@@ -203,6 +213,21 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
+        let (i, start) = match self.cut(len, align, now, ripe)? {
+            Some(found) => found,
+            None => self.add_and_cut(make()?, ripe.started, len, align)?,
+        };
+        if self.short_ahead(ripe)
+            && let Some(memory) = make()
+        {
+            self.add(memory, ripe.started);
+        }
+        self.taken(i, start, len, ripe)
+    }
+
+    /// Where a piece of `len` bytes was cut from a block there is: `None`
+    /// if it is never pooled, `Some(None)` if no block has room.
+    fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<Option<(usize, u64)>> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
@@ -210,8 +235,14 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
+        // The fullest block with room first ([`fullest_first`]), else the
+        // first one with room.
+        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
+        if fullest_first() {
+            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
+        }
+        for i in order {
+            if let Some(block) = self.blocks[i].as_mut()
                 && ripe.is(block)
                 && let Some(start) = block.free.take(len, align)
             {
@@ -226,30 +257,34 @@ impl<B: Clone> Pool<B> {
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
-        let (i, start) = match found {
-            Some(found) => found,
-            None => {
-                let i = self.add(make()?, ripe.started);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
-            }
-        };
-        if ripe.ahead > 0 {
-            if !ripe.is(self.blocks[i].as_ref()?) {
-                let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
-                }
-            }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = make()
-            {
-                self.add(memory, ripe.started);
+        Some(found)
+    }
+
+    /// Adds a block just made and cuts the piece from it.
+    fn add_and_cut(&mut self, memory: B, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
+        let i = self.add(memory, made);
+        Some((i, self.blocks[i].as_mut()?.free.take(len, align)?))
+    }
+
+    /// Whether a block is to be made ahead: fewer are empty (or being made)
+    /// than are wanted.
+    fn short_ahead(&self, ripe: Ripe) -> bool {
+        ripe.ahead > 0 && self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() + self.making_ahead < ripe.ahead
+    }
+
+    /// The piece cut at `start` of block `i`, its memory, and whether it was
+    /// used before.
+    fn taken(&mut self, i: usize, start: u64, len: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        let block = self.blocks[i].as_mut()?;
+        if ripe.ahead > 0 && !ripe.is(block) {
+            let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
             }
         }
-        let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.held += len;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -261,11 +296,14 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        if let Some(block) = self.blocks[piece.block].as_mut() {
+            block.held = block.held.saturating_sub(piece.len);
+        }
         self.resting.push_back((now + REST, piece));
     }
 
@@ -303,6 +341,18 @@ impl<B: Clone> Pool<B> {
     }
 }
 
+/// Whether a piece is cut from the fullest block that has room for it
+/// (`VICTORY_POOL_FULLEST=0`: from the first one, as before). Cut from the
+/// first one, new textures fill the holes old ones left in every block, so a
+/// block is seldom empty and let go (s9: 324 MB of texture blocks free on a
+/// card at 7.0 of 7.1 GB); cut from the fullest, the sparse ones empty as
+/// their textures go and are let go ([`Pool::rested`]). Port of trustno1
+/// 5b6d24c7.
+fn fullest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
+}
+
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
 struct Upload(ID3D12Resource, *mut u8);
@@ -314,6 +364,61 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`Pool::take_ripe`] of a pool behind a lock, with blocks made while the
+/// lock is let go (upstream 7392f58): making one is a 64 MiB heap or upload
+/// buffer made resident and waited for until mapped, over a second near the
+/// card's budget, and every thread that took or gave back a piece waited
+/// behind it. `ripe` is asked again once a block is made, so its mark is
+/// taken after the making. Two threads that both find no room may each make
+/// a block; the second is a block ahead, or a spare [`Pool::reclaim`] lets go.
+fn take_from<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    ripe: impl Fn() -> Ripe,
+    mut make: impl FnMut() -> Option<B>,
+) -> Option<(Piece, B, bool)> {
+    let first = ripe();
+    let mut p = lock(pool);
+    let (i, start) = match p.cut(len, align, now(), first)? {
+        Some(found) => found,
+        None => {
+            drop(p);
+            let made = make();
+            let mark = ripe().started;
+            p = lock(pool);
+            p.add_and_cut(made?, mark, len, align)?
+        }
+    };
+    let ahead = p.short_ahead(first);
+    if ahead {
+        p.making_ahead += 1;
+    }
+    let taken = p.taken(i, start, len, first);
+    drop(p);
+    if ahead {
+        /// Counts the block as made (or not) even if `make` unwinds.
+        struct Making<B: Clone + 'static>(&'static Mutex<Pool<B>>);
+        impl<B: Clone + 'static> Drop for Making<B> {
+            fn drop(&mut self) {
+                let mut p = lock(self.0);
+                p.making_ahead = p.making_ahead.saturating_sub(1);
+            }
+        }
+        let making = Making(pool);
+        let made = make();
+        let mark = ripe().started;
+        let mut p = lock(pool);
+        // Counted off under the same lock the block is added under.
+        std::mem::forget(making);
+        p.making_ahead = p.making_ahead.saturating_sub(1);
+        if let Some(memory) = made {
+            p.add(memory, mark);
+        }
+    }
+    taken
 }
 
 /// Bytes of the pieces textures hold now.
@@ -348,7 +453,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = take_from(&STAGING, bytes, 512, || Ripe::ALL, || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -434,15 +539,28 @@ fn made_now(texture: &ID3D12Resource) {
     recent.push_back((texture.as_raw() as usize, now));
 }
 
+const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was placed in a block, so an aliasing barrier on it is
+/// legal: a committed fallback texture must get none, or the list's
+/// `Close()` fails with `E_INVALIDARG` (trustno1 cc3b465).
+pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut size = 0u32;
+    // SAFETY: asking for presence only (no buffer): writes `size`, no AddRef.
+    unsafe { texture.GetPrivateData(&RECLAIM_KEY, &mut size, None).is_ok() }
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if texture.SetPrivateDataInterface(&RECLAIM_KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
@@ -478,7 +596,7 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = take_from(&TEXTURES, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -594,6 +712,37 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    /// A piece is cut from the fullest block with room, so that a sparse
+    /// block empties as its pieces go and is let go.
+    #[test]
+    fn pieces_are_cut_from_the_fullest_block_with_room() {
+        // Keeps no empty block: the one that empties goes at once.
+        let mut pool: Pool<u32> = Pool::new(0);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        // A whole block and half of a second one.
+        let pieces: Vec<Piece> = (0..48).map(|_| pool.take(BLOCK / 32, 65536, 0, make).unwrap().0).collect();
+        let first = pieces[0].block;
+        let (sparse, dense): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().partition(|p| p.block == first);
+        assert_eq!((sparse.len(), dense.len()), (32, 16));
+        // Every piece of the first block but one back: it is the sparse one.
+        let kept = sparse[0];
+        for p in sparse.into_iter().skip(1) {
+            pool.give(p, 0);
+        }
+        let (p, _, _) = pool.take(BLOCK / 32, 65536, REST, make).unwrap();
+        assert_eq!(p.block, dense[0].block, "a new piece goes to the fuller block");
+        let held = |pool: &Pool<u32>, i: usize| pool.blocks[i].as_ref().unwrap().held;
+        assert_eq!((held(&pool, first), held(&pool, p.block)), (BLOCK / 32, 17 * (BLOCK / 32)));
+        // The last piece of the sparse block back: the block goes.
+        pool.give(kept, REST);
+        pool.rested(2 * REST);
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]

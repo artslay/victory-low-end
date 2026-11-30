@@ -41,6 +41,15 @@
 //!
 //! `VICTORY_AMBIENT_OUTSIDE=<share>[:<least>]` keeps the constant inside rooms
 //! and gives the estimate outside them ([`outside`]).
+//!
+//! `VICTORY_PROBE_NEUTRAL=<level>` (unset/0: off; capped at 2) writes a
+//! neutral light of that level over the resolved diffuse light in place of
+//! the raise ([`neutral_after`]): false colours go, and the true colour of
+//! bounced light with them. Needs `VICTORY_AMBIENT` on (trustno1 89c56d3).
+//!
+//! Without the title's rays the light translucent surfaces get from behind
+//! is cleared after `CS_FinalGather_*`, whether the stand-in is set or not
+//! ([`clear_backlight`]); `VICTORY_TRANSLUCENT_BACKLIGHT=1` keeps it.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -64,6 +73,12 @@ pub(crate) enum Role {
     /// that can light every lamp as if nothing stood in its way
     /// ([`lamp_shadows_off`]).
     LampShadows,
+    /// Gathers the probes' light at each pixel (`CS_FinalGather_*`), and the
+    /// light translucent surfaces (foliage, paper, lamp shades) get from
+    /// behind: without the title's rays that comes through walls and leaves,
+    /// a violet glow, so it is cleared after the program ([`clear_backlight`];
+    /// ScarlettPort 207b634).
+    Gather,
 }
 
 /// The program's part in this, by its name in the container.
@@ -77,6 +92,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if has(b"CS_DenoiseShadowMaskLDSPacked") {
         Some(Role::LampShadows)
+    } else if has(b"CS_FinalGather") {
+        Some(Role::Gather)
     } else {
         None
     }
@@ -116,6 +133,39 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// block no lamp has. The tiled lighting (`TL_PS_*`, 0x28b0-0x2b64) reads it
 /// at table offset 968 and scales a lamp by `1 + (value - 1) * strength`.
 pub(crate) const LAMP_TABLE: (u8, u32) = (1, 24);
+/// Where the gather writes the light translucent surfaces get from behind:
+/// root parameter, place in its table, and the program's register. Packed
+/// (R9G9B9E5 in R32_UINT) at the first, floats at the second; both name the
+/// same image in the frames ScarlettPort saw.
+pub(crate) const BACKLIGHT: [(u8, u32, u32); 2] = [(1, 120, 32), (1, 112, 36)];
+
+/// How the image at a place of [`BACKLIGHT`] is cleared, by its format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Form {
+    Packed,
+    Float,
+}
+
+pub(crate) fn backlight_form(dword: u32, format: i32) -> Option<Form> {
+    match (dword, format) {
+        // R32_UINT
+        (120 | 112, 42) => Some(Form::Packed),
+        // R32G32B32A32_FLOAT, R16G16B16A16_FLOAT, R11G11B10_FLOAT, R32_FLOAT
+        (112, 2 | 10 | 26 | 41) => Some(Form::Float),
+        _ => None,
+    }
+}
+
+/// `VICTORY_TRANSLUCENT_BACKLIGHT=1`: translucent surfaces keep the title's
+/// light from behind, though without rays it comes through walls.
+fn backlight_kept() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| kept_by(&std::env::var("VICTORY_TRANSLUCENT_BACKLIGHT").unwrap_or_default()))
+}
+
+fn kept_by(set: &str) -> bool {
+    matches!(set.trim(), "1" | "on")
+}
 
 /// `VICTORY_LAMP_SHADOWS=off`: every block of the lamps' shadow-mask table
 /// that a lamp has is set to one word, 255, after the title made the table
@@ -142,6 +192,7 @@ pub(crate) fn wanted(role: Role) -> bool {
     match role {
         Role::LampShadows => lamp_shadows_off().is_some(),
         Role::Resolve | Role::Radiance | Role::Air => on(),
+        Role::Gather => !backlight_kept() && !crate::pipeline::builder_runs(),
     }
 }
 
@@ -375,7 +426,10 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=25, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1))"
+// The depth and stencil ranges are volatile: the Radiance and Air passes
+// read neither and are given the image's UAV there (D3D12 debug layer
+// message 646 with a static range; trustno1 a45bea7).
+#define RS "RootConstants(num32BitConstants=25, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -663,6 +717,10 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+// A NaN, infinite or negative channel is 0, the others kept (per channel:
+// the compiler's HLSL 2021 takes no vector `||` or `?:`).
+float clean1(float x) { return (isnan(x) || isinf(x)) ? 0.0 : max(x, 0.0); }
+float3 clean(float3 c) { return float3(clean1(c.r), clean1(c.g), clean1(c.b)); }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -731,6 +789,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * share_of_estimate * open;
+    // NaN/Inf/negative per channel scrubbed (trustno1 e1681b6, 3e803d8).
+    found = clean(found);
     // Never under the least light asked for (estimate:<share>:<least>).
     float3 floor_light = float3(1.0, 0.98, 0.94) * least_light * open * gain_at(cells[CELLS], p);
     // (VICTORY_AMBIENT_OUTSIDE) Outside rooms the constant's share of the
@@ -742,6 +802,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     float3 was = unpack(light[p]);
+    was = clean(was);
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue) is dropped, and its bluer kind (blue over 2.5x green and over
+    // red): the cap below weighs blue at 0.07, so it passed as purple light,
+    // most of it on plants (trustno1 826ba15). Sky light keeps green above
+    // 0.4x blue and sunsets keep blue low, so neither is touched.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -847,21 +915,135 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     })
 }
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn build() -> Option<Pass> {
+    let host = host()?;
+    make(&host.device, |bytes| host.uav_buffer(bytes))
+        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
+        .ok()
+}
+
+/// Whether the passes are made by a thread of ours and left out until they
+/// are (`VICTORY_AMBIENT_ASIDE=1`). Made by the list thread that first wants
+/// them, the seven creations took the driver as long as the title's own
+/// pipelines in a run with an empty cache, tens of seconds; the list threads
+/// behind it waited too, the submission they were translating stood at the
+/// head of the line, and the present behind it with the title's thread in it
+/// past the title's 30 s watchdog.
+fn aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ASIDE").is_some_and(|v| v == "1"))
+}
+
 fn pass() -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
-            .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
-            .ok()
-    })
-    .as_ref()
+    if !aside() {
+        return PASS.get_or_init(build).as_ref();
+    }
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let made = std::thread::Builder::new()
+            .name("victory-ambient".into())
+            .spawn(|| {
+                let began = std::time::Instant::now();
+                PASS.get_or_init(build);
+                tracing::info!(
+                    ms = began.elapsed().as_millis() as u64,
+                    "the passes of the stand-in for the indirect light are made"
+                );
+            });
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "no thread to make the stand-in for the indirect light");
+            let _ = PASS.set(None);
+        }
+    });
+    PASS.get()?.as_ref()
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+fn parse_neutral(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(2.0))
+}
+
+fn neutral_level() -> Option<f32> {
+    static LEVEL: OnceLock<Option<f32>> = OnceLock::new();
+    *LEVEL.get_or_init(|| parse_neutral(&std::env::var("VICTORY_PROBE_NEUTRAL").unwrap_or_default()))
+}
+
+const NEUTRAL_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { uint packed; uint width; uint height; };
+RWTexture2D<uint> light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void neutral(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    light[at.xy] = packed;
+}
+"#;
+
+/// `level` times a warm white as R9G9B9E5 the way the passes' `pack` writes
+/// it: each of r, g, b is m * 2^(e - 24), m under 512.
+fn pack_neutral(level: f32) -> u32 {
+    let c = [1.0, 0.98, 0.94].map(|k: f32| k * level);
+    let mut e = ((c[0].max(1e-9).log2().floor() as i32) + 16).clamp(0, 31);
+    if c[0] * 2f32.powi(24 - e) >= 511.5 {
+        e = (e + 1).min(31);
+    }
+    let scale = 2f32.powi(24 - e);
+    let m = c.map(|v| ((v * scale + 0.5) as u32).min(511));
+    m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
+}
+
+/// With `VICTORY_PROBE_NEUTRAL`, after the title's resolve of the diffuse
+/// light (`image`, R32_UINT of `desc`'s size, its heap set): that image
+/// becomes the neutral light. False if it is off or not made.
+pub(crate) fn neutral_after(list: &HostList, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    let Some(level) = neutral_level() else {
+        return false;
+    };
+    static PASS: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    let made = PASS.get_or_init(|| {
+        let device = &host()?.device;
+        let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))
+            .inspect_err(|e| tracing::warn!(error = %e, "no neutral probe light"))
+            .ok()?;
+        // SAFETY: the shader holds its root signature; the code outlives the creations.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).ok()?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pipeline = device.CreateComputePipelineState(&desc).ok()?;
+            Some((root, pipeline))
+        }
+    });
+    let Some((root, pipeline)) = made else {
+        return false;
+    };
+    let words = [pack_neutral(level), desc.Width as u32, desc.Height];
+    let l = &list.list;
+    // SAFETY: an open list with the image's heap set; the title's program
+    // has just written the image, so it is in the UAV state.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(root);
+        l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetPipelineState(pipeline);
+        l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(level, "the neutral probe light (VICTORY_PROBE_NEUTRAL)"));
+    true
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -892,6 +1074,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     if role == Role::LampShadows {
         return unshadow(list, pass, views);
+    }
+    if role == Role::Gather {
+        return false;
     }
     let (level, constant, around) = match set() {
         Set::Off => return false,
@@ -989,8 +1174,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 report_mean(list, pass);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            // (Recorded by `unshadow`, above.)
-            Role::LampShadows => {}
+            // (Recorded by `unshadow`, above; the gather has `clear_backlight`.)
+            Role::LampShadows | Role::Gather => {}
             Role::Resolve => {
                 // (With the constant, only for the air's bound and the
                 // estimate outside rooms.)
@@ -1123,9 +1308,118 @@ fn unshadow(list: &HostList, pass: &Pass, views: &Views) -> bool {
     true
 }
 
+/// Clears the light translucent surfaces get from behind: its own small
+/// pass, so the stand-in's are not made for it when the stand-in is off.
+const CLEAR_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), DescriptorTable(UAV(u0))"
+cbuffer Set : register(b0) { uint width; uint height; };
+#ifdef PACKED
+RWTexture2D<uint> image : register(u0);
+#else
+RWTexture2D<float4> image : register(u0);
+#endif
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clear(uint3 at : SV_DispatchThreadID) {
+    if (at.x < width && at.y < height) image[at.xy] = 0;
+}
+"#;
+
+struct Clear {
+    root: ID3D12RootSignature,
+    packed: ID3D12PipelineState,
+    float: ID3D12PipelineState,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Clear {}
+// SAFETY: as above.
+unsafe impl Sync for Clear {}
+
+fn make_clear(device: &ID3D12Device) -> windows::core::Result<Clear> {
+    let mut root: Option<ID3D12RootSignature> = None;
+    let mut pipeline = |defines: &str| -> windows::core::Result<ID3D12PipelineState> {
+        let code = crate::host::compile(&format!("{defines}\n{CLEAR_SOURCE}"), s!("clear"), s!("cs_5_1"))?;
+        // SAFETY: the root signature is inside the shader; plain creations.
+        unsafe {
+            if root.is_none() {
+                root = Some(device.CreateRootSignature(0, &code)?);
+            }
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&desc)
+        }
+    };
+    let packed = pipeline("#define PACKED")?;
+    let float = pipeline("")?;
+    Ok(Clear { root: root.ok_or_else(windows::core::Error::empty)?, packed, float })
+}
+
+/// After the gather, in `list` with the program's view heap set: `image` (a
+/// view in that heap, of `size`) to zeros. Replaces the list's compute root
+/// signature and pipeline; false if it recorded nothing.
+pub(crate) fn clear_backlight(
+    list: &HostList,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    form: Form,
+    dword: u32,
+) -> bool {
+    static CLEAR: OnceLock<Option<Clear>> = OnceLock::new();
+    let made = || {
+        let made = make_clear(&host()?.device);
+        made.inspect_err(|e| tracing::warn!(error = %e, "translucent surfaces' light from behind is not cleared")).ok()
+    };
+    let Some(clear) = CLEAR.get_or_init(made).as_ref() else {
+        return false;
+    };
+    static SAID: Mutex<Vec<(u32, Form)>> = Mutex::new(Vec::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&(dword, form)) && said.len() < 4 {
+            said.push((dword, form));
+            tracing::info!(
+                ?form,
+                dword,
+                ?size,
+                "translucent surfaces' light from behind cleared after the final gather: without rays it comes through walls (VICTORY_TRANSLUCENT_BACKLIGHT=1 keeps it)"
+            );
+        }
+    }
+    let l = &list.list;
+    // SAFETY: an open list with the heap of the view set; the title's program
+    // has just written through that view, so the image is in the state it needs.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&clear.root);
+        l.SetComputeRoot32BitConstants(0, 2, size.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetPipelineState(if form == Form::Packed { &clear.packed } else { &clear.float });
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_probe_light() {
+        for value in ["", "0", "off", "-1", "nan", "inf"] {
+            assert_eq!(parse_neutral(value), None, "{value}");
+        }
+        assert_eq!(parse_neutral(" 0.3 "), Some(0.3));
+        assert_eq!(parse_neutral("100"), Some(2.0));
+        let v = pack_neutral(0.3);
+        let rgb = [v & 511, v >> 9 & 511, v >> 18 & 511].map(|m| m as f32 * 2f32.powi((v >> 27) as i32 - 24));
+        for (got, want) in rgb.iter().zip([0.3, 0.294, 0.282]) {
+            assert!((got - want).abs() < 0.002, "{rgb:?}");
+        }
+    }
 
     #[test]
     fn settings() {
@@ -1176,6 +1470,20 @@ mod tests {
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"..CS_DenoiseShadowMaskLDSPacked_113e2add_Wrapped.."), Some(Role::LampShadows));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert_eq!(role(b"..CS_FinalGather_x.."), Some(Role::Gather));
+    }
+
+    #[test]
+    fn backlight_forms_and_switch() {
+        assert_eq!(backlight_form(120, 42), Some(Form::Packed));
+        assert_eq!(backlight_form(112, 42), Some(Form::Packed));
+        assert_eq!(backlight_form(112, 10), Some(Form::Float));
+        assert_eq!(backlight_form(112, 2), Some(Form::Float));
+        assert_eq!(backlight_form(120, 10), None);
+        assert_eq!(backlight_form(112, 28), None);
+        assert_eq!(backlight_form(176, 42), None);
+        assert!(!kept_by("") && !kept_by("0"));
+        assert!(kept_by("1") && kept_by(" on "));
     }
 
     /// The passes compile with the system's compiler and the host takes them.
@@ -1185,5 +1493,6 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        make_clear(&host.device).expect("the clears");
     }
 }

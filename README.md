@@ -1,3 +1,80 @@
+# Low-end fork: four old cores and an 8 GB card
+
+**English** | [Português](README.pt-BR.md)
+
+This fork is about **weak PCs**: an old four-core CPU, an 8 GB card and Windows 10. It builds on
+VI-BR-PORT and the projects credited below. There the card was often the limit; on a 4C/8T CPU the
+**processor** is, so most of the work here takes time off the CPU's threads.
+
+**No game files or assets are in this repository.** You need your own copy. [docs/asset-policy.md](docs/asset-policy.md)
+lists what is allowed (short signatures) and the one exception (the BCPack format tables). Nothing here is
+connected with, or endorsed by, the game's developer or publisher.
+
+## Measured
+
+One PC: i7-4790 (4C/8T, 2014), RX 7600 8 GB, 32 GB of RAM, Windows 10 22H2. Open world, 1280x720
+upscaled to 1920x1080. Milliseconds of a **rendered** frame, by how many draws the frame has (a
+robust fit over the log's 5-second lines). Each column is a single run on a changing route, so
+treat differences of a few ms as noise.
+
+| Draws in the frame | Before | After, two runs |
+|---|---|---|
+| 3,000 | 97 ms | 91 to 95 ms |
+| 5,000 | 115 ms | 104 to 109 ms |
+| 7,000 | 132 ms | 118 to 122 ms |
+| 9,000 | 150 ms | 131 to 136 ms |
+
+That is about 9 rendered frames a second in the middle. Frame generation shows each twice (about 17 to 19 on the
+screen), but the controls still answer at the rendered rate. **It is playable-ish, not smooth**:
+20 shown in every scene is the goal and is not reached yet.
+
+## What it changes
+
+- Less waiting and lock traffic on the threads that translate the title's lists, and buffers that are reused instead of made every frame.
+- The upscaler's work written into the list's own stream, so the title does not wait for it.
+- PC FidelityFX upscaling and frame generation (you supply AMD's DLLs).
+- A frame-rate counter that counts generated frames (`VICTORY_FPS=1`, F3 hides it).
+- `scripts\play-low-end.cmd`: every setting of the measured run in one file.
+
+Most of it can be turned off by a `VICTORY_*` variable to compare.
+
+## Run it
+
+Needs an x86-64 CPU with **AVX2** (the build targets Haswell).
+
+```
+cargo build --release --locked -p victory
+scripts\play-low-end.cmd "C:\path\to\your\game.exe"
+```
+
+Put these in `target\release` before the first run; none is in this repository:
+
+- `D3D12\D3D12Core.dll`, from the NuGet package Microsoft.Direct3D.D3D12 **1.619.x**. Without it every Direct3D 12 call fails.
+- `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`, from AMD's FidelityFX SDK. Without
+  the first, set `VICTORY_FSR_PC=0` in the script.
+
+The log is `target\release\run.err.log`. Back up your saves first.
+
+## Known problems
+
+- Trees and small objects pop in: 8 GB fills up and textures queue for seconds.
+- Memory use grows: about 22 GB of RAM in the measured sessions. 16 GB PCs are untested.
+- Ray tracing is off; indirect light is an estimate.
+
+## Credits
+
+GPL-3.0, as the projects it comes from; their authors keep their copyright. Code or ideas were taken from
+[VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT) (the base), VIctory and its contributors (see the git history),
+[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+[RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN) and
+[victory-rdna4-0326](https://github.com/HexNomad23/victory-rdna4-0326), ScarlettPort (ZigZagBoi1 and contributors),
+[XCL](https://github.com/ivall/xcl), DoubleGhosty (Agility SDK export), DexNom/VIctory and beloooo (PC FSR),
+VIctory AMD (eikkapine) and avatarmanz. The FidelityFX SDK definitions are AMD's, under the MIT licence.
+
+---
+
+The rest of this page is VI-BR-PORT's own README; its numbers and advice are for its hardware, not for this fork's.
+
 # VI-BR-PORT: the build for 8 GB cards
 
 **English** | [Português](README.pt-BR.md)

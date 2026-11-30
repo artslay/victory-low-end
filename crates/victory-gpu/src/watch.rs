@@ -67,6 +67,9 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // Counted with the part held: a walk that missed this note read the
+        // count before it moved ([`noted`]).
+        NOTED[(page >> NOTED_SHIFT) % NOTED.len()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -174,7 +177,7 @@ impl Notes {
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
         match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
+            Some(mut pieces) => pieces.all(|(from, to)| {
                 let s = self.read(shard_of(from));
                 s.written.range(from..to).all(|(&p, &w)| each(p, w))
             }),
@@ -230,16 +233,15 @@ impl Notes {
 
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking (then each part
-/// is looked at once).
-fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
-    if first >= last {
-        return Some(Vec::new());
-    }
-    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
-    if b - a >= 4 * SHARDS {
+/// is looked at once). Walked, not collected: a list of them was an
+/// allocation and a free on every walk of the submitting thread.
+fn pieces(first: usize, last: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
+    // An empty range walks no pieces: `a > b` makes `a..=b` empty.
+    let (a, b) = if first >= last { (1, 0) } else { (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT) };
+    if b >= a + 4 * SHARDS {
         return None;
     }
-    Some((a..=b).map(|piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))).collect())
+    Some((a..=b).map(move |piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))))
 }
 
 /// Parts of [`Notes`] held ([`Notes::hold`]).
@@ -272,7 +274,6 @@ impl Held<'_> {
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         match pieces(first, last) {
             Some(pieces) => pieces
-                .into_iter()
                 .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
                 .collect(),
             None => {
@@ -694,6 +695,12 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`. Looked at first, so a kept asking costs no
+    // per-range lookups (ScarlettPort 2387034).
+    if journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -705,11 +712,6 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut i = 0;
@@ -1224,13 +1226,50 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Notes of pages counted per 4 MiB of title memory ([`NOTED_SHIFT`]), every
+/// `NOTED.len()`th 4 MiB on one count: a range whose counts stand where they
+/// stood has no note it did not have then ([`Shard::note`]).
+static NOTED: [std::sync::atomic::AtomicU64; 1024] = [const { std::sync::atomic::AtomicU64::new(0) }; 1024];
+const NOTED_SHIFT: u32 = 6;
+
+/// The sum of [`NOTED`]'s counts over pages `[first, last)`, which grows
+/// whenever one of them is noted; `None` for a range too long to be worth it.
+fn noted(first: usize, last: usize) -> Option<u64> {
+    let (a, b) = (first >> NOTED_SHIFT, last.checked_sub(1)? >> NOTED_SHIFT);
+    if a > b || b - a >= NOTED.len() / 4 {
+        return None;
+    }
+    Some((a..=b).map(|g| NOTED[g % NOTED.len()].load(std::sync::atomic::Ordering::Relaxed)).sum())
+}
+
+/// What [`nothing_new`] last found of a copy: the range it found nothing new
+/// in, and [`noted`] of it then (`to` 0: nothing). Read and written under the
+/// copy's `copied` lock, and forgotten when that lowers a page's asking.
+///
+/// The same copies are looked at again in each of a frame's 30-odd
+/// submissions, and the journal walk of their pages, for nearly all of them
+/// to hear that nothing was written, was 15% of the submitting thread
+/// (profile r8). `VICTORY_SAME_MEMO=0`: walked every time, as before.
+#[derive(Default)]
+pub(crate) struct Same {
+    from: std::sync::atomic::AtomicUsize,
+    to: std::sync::atomic::AtomicUsize,
+    noted: std::sync::atomic::AtomicU64,
+}
+
+impl Same {
+    pub(crate) fn forget(&self) {
+        self.to.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, same: &Same) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1245,8 +1284,24 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    use std::sync::atomic::Ordering::Relaxed;
+    // Counted before the walk: a note it misses moves the count after.
+    let count = if crate::toggled!("VICTORY_SAME_MEMO") { noted(first, last) } else { None };
+    if let Some(count) = count
+        && same.to.load(Relaxed) == end
+        && same.from.load(Relaxed) == start
+        && same.noted.load(Relaxed) == count
+    {
+        return true;
+    }
+    let found = (ranged != 0 || taken.iter().all(|&at| at != 0))
+        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
+    if found && let Some(count) = count {
+        same.from.store(start, Relaxed);
+        same.to.store(end, Relaxed);
+        same.noted.store(count, Relaxed);
+    }
+    found
 }
 
 impl Tracked {
@@ -5518,8 +5573,11 @@ mod port7_tests {
         assert_eq!(shards_of(P - 1, P + 1), 0b11);
         assert_eq!(shards_of(63 * P, 65 * P), 1 << 63 | 1);
         assert_eq!(shards_of(5, 5 + SHARDS * P), u64::MAX);
-        assert_eq!(pieces(P - 2, 2 * P + 3), Some(vec![(P - 2, P), (P, 2 * P), (2 * P, 2 * P + 3)]));
-        assert_eq!(pieces(0, 1 << 40), None);
+        let listed = |first, last| pieces(first, last).map(|p| p.collect::<Vec<_>>());
+        assert_eq!(listed(P - 2, 2 * P + 3), Some(vec![(P - 2, P), (P, 2 * P), (2 * P, 2 * P + 3)]));
+        assert_eq!(listed(0, 1 << 40), None);
+        assert_eq!(listed(5, 5), Some(vec![]));
+        assert_eq!(listed(9, 3), Some(vec![]));
         let notes = Notes::new();
         let mut want: BTreeMap<usize, u64> = BTreeMap::new();
         let mut seed = 7;

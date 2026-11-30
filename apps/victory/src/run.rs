@@ -63,6 +63,20 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The PC FidelityFX upscaler in place of the console's, when asked
+    // (`VICTORY_FSR_PC=1`): the console's upscaling, translated, was measured
+    // at 254 ms of card time a frame; the PC one costs about nothing.
+    #[cfg(windows)]
+    if std::env::var_os("VICTORY_FSR_PC").is_some_and(|v| v == "1") {
+        let dir = std::env::var_os("VICTORY_FIDELITYFX_DIR")
+            .map(std::path::PathBuf::from)
+            .context(
+                "VICTORY_FSR_PC=1 needs VICTORY_FIDELITYFX_DIR (the folder with amd_fidelityfx_upscaler_dx12.dll)",
+            )?;
+        victory_hle::modules::fidelityfx::use_host_dir(&dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -186,6 +200,10 @@ pub fn run(
     crate::title_patch::apply(&image)?;
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg)?;
+    // The sampling profiler in every build: it does nothing unless
+    // `VICTORY_PROFILE` is set (release builds are what is measured).
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(|| 0);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
