@@ -21,6 +21,8 @@ mod ambient;
 mod capture;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
+pub mod clobber;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;

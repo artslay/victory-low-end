@@ -217,15 +217,42 @@ fn helpers_raised() -> bool {
     crate::toggled!("VICTORY_HELPER_PRIORITY")
 }
 
-/// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
-/// each piece of work; it asks the system only when the switch has changed.
+/// Whether the thread that lands flights (`host::relay_worker`) runs at the
+/// submitting thread's priority too (`VICTORY_RELAY_PRIORITY`, off unless set
+/// and not `0`; with `VICTORY_AB` naming it, on in its phases on).
+///
+/// Off because only inferred: a landing took 78 ms a frame of wall for some
+/// 10 ms of processor (one line of the log, 4C/8T), so it stood for the rest,
+/// on the card or for want of a processor, and the submitting thread waits for
+/// it (4.5 to 9 ms of settles a frame from 7,000 draws). Which, is for an A/B.
+fn relay_raised() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RELAY_PRIORITY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RELAY_PRIORITY"))
+}
+
+/// A helper's priority ([`helpers_raised`], [`relay_raised`]). [`Self::keep`]
+/// is called before each piece of work; it asks the system only when the
+/// switch has changed.
 pub(crate) struct Priority {
+    raised: fn() -> bool,
     applied: Option<bool>,
 }
 
 impl Priority {
     pub(crate) fn new() -> Self {
-        let mut priority = Self { applied: None };
+        Self::by(helpers_raised)
+    }
+
+    pub(crate) fn of_relay() -> Self {
+        Self::by(relay_raised)
+    }
+
+    fn by(raised: fn() -> bool) -> Self {
+        let mut priority = Self { raised, applied: None };
         priority.keep();
         priority
     }
@@ -234,7 +261,7 @@ impl Priority {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        let on = helpers_raised();
+        let on = (self.raised)();
         if self.applied == Some(on) {
             return;
         }
@@ -268,5 +295,35 @@ mod tests {
         assert!(reserve_of(&smt[..4]).is_none());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn a_priority_goes_by_its_own_switch_there_and_back() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        static ON: AtomicBool = AtomicBool::new(false);
+        std::thread::spawn(|| {
+            // SAFETY: our own thread.
+            let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let before = now();
+            let mut priority = Priority::by(|| ON.load(Relaxed));
+            // Off: as a thread is made.
+            assert_eq!((before, now()), (THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_NORMAL));
+            ON.store(true, Relaxed);
+            priority.keep();
+            assert_eq!(now(), THREAD_PRIORITY_ABOVE_NORMAL);
+            ON.store(false, Relaxed);
+            priority.keep();
+            assert_eq!(now(), THREAD_PRIORITY_NORMAL);
+            // The relay's is off unless asked.
+            if std::env::var_os("VICTORY_RELAY_PRIORITY").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+                Priority::of_relay();
+                assert_eq!(now(), THREAD_PRIORITY_NORMAL);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

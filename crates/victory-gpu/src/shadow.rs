@@ -1625,9 +1625,21 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the processor's,
+/// 2 to 6, or `VICTORY_WIDE_THREADS`. Copies are some 26 ms of the lane's
+/// preparing with 2 helpers (4C/8T) beside the lane, and the helpers were
+/// near fully busy during them; whether more help is for a run to show.
+/// Asked once: the threads made and the jobs [`wide_each`] makes must agree.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| wide_threads_of(std::env::var("VICTORY_WIDE_THREADS").ok().as_deref()))
+}
+
+fn wide_threads_of(asked: Option<&str>) -> usize {
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(1, 8),
+        None => std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6),
+    }
 }
 
 fn workers() -> &'static Workers {
@@ -1933,9 +1945,18 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_threads_of};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn threads_asked_for_are_kept_within_bounds() {
+        let unasked = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        for v in [None, Some(""), Some("many"), Some("-1")] {
+            assert_eq!(wide_threads_of(v), unasked, "{v:?}");
+        }
+        assert_eq!([Some("0"), Some("3"), Some(" 3 "), Some("99")].map(wide_threads_of), [1, 3, 3, 8]);
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -3367,6 +3388,8 @@ impl Shadow {
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
                 let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
+                #[cfg(feature = "diagnostics")]
+                crate::clobber::put(self.id, start + at + first, &title[..n], &was[..n]);
                 if !runs.is_empty() {
                     written += put_changed(start + at + first, &was[..n], &title[..n]);
                 }
@@ -3453,6 +3476,10 @@ impl Shadow {
             return 0;
         }
         let was = title.clone();
+        #[cfg(feature = "diagnostics")]
+        if let Some(mut look) = crate::clobber::Look::begin(false, Some(self)) {
+            look.compare(start + at, now, held, &was);
+        }
         if !merge_piece(now, held, title) {
             return 0;
         }
@@ -4611,6 +4638,10 @@ impl Shadow {
             // was before the submission, else the title's.
             let mut differs = 0u8;
             let was = title.clone();
+            #[cfg(feature = "diagnostics")]
+            if let Some(mut look) = crate::clobber::Look::begin(false, Some(self)) {
+                look.compare(start + at, gpu, old, &was);
+            }
             for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
                 let wrote = if *g != *o { 0xffu8 } else { 0 };
                 let merged = (*t & !wrote) | (*g & wrote);
@@ -4681,8 +4712,14 @@ impl Shadow {
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let was = title.clone();
         let mut changed = false;
+        #[cfg(feature = "diagnostics")]
+        let mut look = crate::clobber::Look::begin(true, Some(self));
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
+            #[cfg(feature = "diagnostics")]
+            if mapped && let Some(look) = &mut look {
+                look.compare(start + at + a, &gpu[a..b], &held[a..b], &was[a..b]);
+            }
             // Title memory that is not mapped: the CPU's side keeps what
             // the card wrote, as before; `title` is scratch then.
             changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
@@ -5031,6 +5068,51 @@ mod land_tests {
         }
     }
 
+    /// `VICTORY_TITLE_WINS`: a byte the title kept goes up to the card with
+    /// the next refresh, and so does the value it had before the card's, if
+    /// the title writes that again.
+    #[test]
+    fn a_kept_title_byte_goes_up() {
+        assert!(crate::safecopy::on());
+        let title = memory(PIECE, true);
+        let Some(shadow) = copy_of(title, PIECE) else {
+            return; // no host GPU
+        };
+        shadow.pending.lock().unwrap().push((title, title + PIECE));
+        shadow.has_pending.store(true, Ordering::Release);
+        let dirty = || std::mem::take(&mut *shadow.card.as_ref().expect("made with one").dirty.lock().unwrap());
+        // SAFETY: committed, aligned; touched by this thread.
+        let at = |base: usize| unsafe { &*((base + 64) as *const AtomicU32) };
+        let refresh = || {
+            let mut runs = usize::MAX;
+            assert!(!shadow.merge_under_writes(title, PIECE, &mut runs));
+        };
+        refresh();
+        assert!(dirty().is_empty());
+        for then in [7, 0] {
+            // The copy holds 0, the card wrote 5, the title 7 since the copy
+            // was refreshed; then, perhaps, 0 again.
+            at(title).store(7, Ordering::Relaxed);
+            let now = 5u32.to_le_bytes();
+            let held = shadow.data.wrapping_add(64);
+            // SAFETY: four bytes of each.
+            unsafe {
+                assert_eq!(crate::safecopy::keep_title((title + 64) as *const u8, now.as_ptr(), held, 4), 1);
+                let done = crate::safecopy::merge((title + 64) as *mut u8, now.as_ptr(), held, 4, true);
+                assert_eq!(done, crate::safecopy::Merged { new: 0, dwords: 0, there: true });
+            }
+            assert_eq!((at(title).load(Ordering::Relaxed), at(shadow.data as usize).load(Ordering::Relaxed)), (7, 5));
+            at(title).store(then, Ordering::Relaxed);
+            refresh();
+            assert_eq!(dirty().first().map(|run| run.0), Some(64), "{then}");
+            assert_eq!(at(shadow.data as usize).load(Ordering::Relaxed), then);
+            // As it was for the next time.
+            at(title).store(0, Ordering::Relaxed);
+            refresh();
+            dirty();
+        }
+    }
+
     /// Landings of one copy on several threads, the title writing dwords of
     /// the same blocks, and the title's bytes put into the CPU's side under
     /// the shaders' writes ([`Shadow::merge_under_writes`]), all at once. The
@@ -5267,6 +5349,24 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         crate::host::retire(shadow);
     }
     n
+}
+
+/// Every live copy of any of title memory `[from, to)` that the tables name,
+/// with which, under their locks: `each` may only look. False if one was
+/// busy, which is not waited for (diagnostics: `crate::clobber`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn live_in(from: usize, to: usize, each: &mut dyn FnMut(&'static str, &Shadow)) -> bool {
+    // One asking at a time, and one table: none is busy because of another asking.
+    static ASKING: Mutex<()> = Mutex::new(());
+    let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, to) = (from as u64, to as u64);
+    // (All that start below: asked a few times a second.)
+    let buffers = BUFFERS.try_read().map(|map| {
+        map.range(..(to, 0)).filter(|(_, e)| e.end > from).filter_map(|(_, e)| e.shadow.as_deref()).for_each(|s| each("buffer", s));
+    });
+    let loose = LOOSE.try_read().map(|map| map.range(..(to, 0)).filter(|(k, _)| k.0 + k.1 > from).for_each(|(_, s)| each("window", s)));
+    let exact = EXACT.try_lock().map(|map| map.1.range(..(to, 0)).filter(|(k, _)| k.0 + k.1 > from).for_each(|(_, (s, _))| each("view", s)));
+    buffers.is_ok() && loose.is_ok() && exact.is_ok()
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
@@ -6045,6 +6145,30 @@ mod made_tests {
     use super::{MADE_UNLOCKED, find, make_unlocked, register, unregister};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+
+    /// The copies of any of a range, by the table that names them.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn live_in_gives_the_copies_of_a_range() {
+        let mut bytes = vec![0u8; 0x3000];
+        let start = 0x7600_0000_0000u64;
+        let key = (start, 0x3000u64);
+        let copy = super::Shadow::unbacked(start, bytes.as_mut_ptr(), key.1, true);
+        super::LOOSE.write().unwrap().insert(key, copy.clone());
+        let seen = |from: usize, to: usize| {
+            let mut seen = Vec::new();
+            // (Other tests hold the tables now and then.)
+            while !super::live_in(from, to, &mut |what, s| seen.push((what, s.id()))) {
+                std::thread::yield_now();
+            }
+            seen
+        };
+        let at = start as usize;
+        let [before, first, last, behind] = [at - 0x1000, at, at + 0x2000, at + 0x3000].map(|a| seen(a, a + 0x1000));
+        super::LOOSE.write().unwrap().remove(&key);
+        assert_eq!((before, behind), (Vec::new(), Vec::new()));
+        assert_eq!((first, last), (vec![("window", copy.id())], vec![("window", copy.id())]));
+    }
 
     /// Four threads ask for a title buffer's copy at once: one copy is made
     /// (outside the map's lock), and all four are given it.

@@ -34,6 +34,10 @@ screen), but the controls still answer at the rendered rate. **It is playable-is
 - Less waiting and lock traffic on the threads that translate the title's lists, and buffers that are reused instead of made every frame.
 - The upscaler's work written into the list's own stream, so the title does not wait for it.
 - PC FidelityFX upscaling and frame generation (you supply AMD's DLLs).
+- Audio: the XMA decoder runs ahead of the other threads (it was starved on a busy 4C/8T), and decodes and
+  reverberates with less CPU. Built and unit-tested; not yet judged by ear in the game.
+- A table that grew by about 800 MB in 17 minutes in the world (views that differed only in unused bytes) should no
+  longer grow like that. Not yet measured in a long session.
 - A frame-rate counter that counts generated frames (`VICTORY_FPS=1`, F3 hides it).
 - `scripts\play-low-end.cmd`: every setting of the measured run in one file.
 
@@ -73,7 +77,7 @@ GPL-3.0, as the projects it comes from; their authors keep their copyright. Code
 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
 [RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN) and
 [victory-rdna4-0326](https://github.com/HexNomad23/victory-rdna4-0326), ScarlettPort (ZigZagBoi1 and contributors),
-[XCL](https://github.com/ivall/xcl), DoubleGhosty (Agility SDK export), DexNom/VIctory and beloooo (PC FSR),
+[foxhound](https://github.com/readmet3xt-lab/foxhound), [XCL](https://github.com/ivall/xcl), DoubleGhosty (Agility SDK export), DexNom/VIctory and beloooo (PC FSR),
 VIctory AMD (eikkapine) and avatarmanz. The FidelityFX SDK definitions are AMD's, under the MIT licence.
 
 ---

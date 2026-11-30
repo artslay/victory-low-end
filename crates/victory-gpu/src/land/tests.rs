@@ -151,6 +151,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
     assert!(crate::safecopy::on());
     let title = Title::new(2 * BLOCK);
     let mut random = Random(5);
+    let mut conflicts = 0;
     for round in 0..300usize {
         let from = (random.next() % 5000) & !3;
         let len = (random.next() % BLOCK).min(BLOCK - from).max(1);
@@ -191,26 +192,66 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         }
         let asked = crate::watch::writes(title.at, title.at + BLOCK, true).expect("a view").0;
         let mut notes = Notes::default();
+        // Both ways of `VICTORY_TITLE_WINS`.
+        let wins = round % 2 == 1;
         // SAFETY: vectors of `len` bytes.
-        let put = unsafe { piece(title.at + from, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, std::ptr::null()) };
+        let put = unsafe {
+            piece_at(title.at + from, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, round % 5 != 0, std::ptr::null(), wins)
+        };
         notes.flush();
+        let mut kept = 0;
         let mut expect_held = base.clone();
         let mut expect = there.clone();
         for &(a, b) in &parts {
             for i in a..b {
                 if now[i] != base[i] {
-                    expect[i] = now[i];
+                    if wins && there[i] != base[i] && there[i] != now[i] {
+                        kept += 1;
+                    } else {
+                        expect[i] = now[i];
+                    }
                     expect_held[i] = now[i];
                 }
             }
         }
+        conflicts += kept;
         assert!(held == expect_held, "round {round}");
         assert!(title.bytes()[from..from + len] == expect[..], "round {round}");
         // Told: a refresh from now on takes the block again.
         let (_, written) = crate::watch::writes(title.at, title.at + BLOCK, true).expect("a view");
         let told = written.iter().any(|&(page, at)| page == title.at / BLOCK && at > asked);
-        assert!(told || put == 0, "round {round}: {put} bytes, {written:?} after {asked}");
+        assert!(told || put == 0 && kept == 0, "round {round}: {put} bytes, {kept} kept, {written:?} after {asked}");
     }
+    assert!(conflicts > 50, "{conflicts}");
+}
+
+/// `VICTORY_TITLE_WINS`: a block with a kept byte is not one the copy is up
+/// to date with, and what another copy landed there just before is not kept.
+#[test]
+fn a_kept_byte_is_noted_and_another_copys_landing_is_not_kept() {
+    assert!(crate::safecopy::on());
+    let title = Title::new(BLOCK);
+    let land = |notes: &mut Notes, wins| {
+        crate::watch::writing(title.at, BLOCK);
+        // SAFETY: the view's first byte.
+        unsafe { (title.at as *mut u8).write_volatile(3) };
+        let mut held = [1u8];
+        // SAFETY: arrays of a byte.
+        unsafe { piece_at(title.at, [2u8].as_ptr(), held.as_mut_ptr(), &[(0, 1)], true, notes, true, std::ptr::null(), wins) };
+        assert_eq!(held, [2]);
+        title.bytes()[0]
+    };
+    let block = title.at / BLOCK;
+    let mut notes = Notes::default();
+    assert_eq!(land(&mut notes, false), 2);
+    assert_eq!(notes.landed, [(block, std::ptr::null())]);
+    let mut notes = Notes::default();
+    assert_eq!(land(&mut notes, true), 3);
+    assert_eq!((notes.pages.len(), notes.landed.len()), (1, 2));
+    // (Not flushed: the copy is none.)
+    let mut notes = Notes::default();
+    notes.landed.push((block, std::ptr::dangling()));
+    assert_eq!(land(&mut notes, true), 2);
 }
 
 /// A piece whose title memory is away only while the runtime changes a
@@ -457,7 +498,7 @@ fn what_landing_costs() {
                             let mut notes = Notes::default();
                             for &(at, now, held) in &landing[jobs[j].clone()] {
                                 // SAFETY: each its own bytes.
-                                unsafe { piece_at(at, now as *const u8, held as *mut u8, &[(0, BLOCK)], true, &mut notes, beside, std::ptr::null()) };
+                                unsafe { piece_at(at, now as *const u8, held as *mut u8, &[(0, BLOCK)], true, &mut notes, beside, std::ptr::null(), false) };
                             }
                             notes.flush();
                         });

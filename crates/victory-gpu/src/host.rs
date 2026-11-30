@@ -1861,12 +1861,11 @@ pub(crate) fn dred_any() -> bool {
 
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// it costs next to nothing and can stay on while the title is played (in
+/// release builds too: a rare loss shows up there, not in a diagnostics run).
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -4309,6 +4308,8 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    // (The submitting thread waits for landings; `VICTORY_RELAY_PRIORITY`.)
+    let mut priority = crate::cores::Priority::of_relay();
     let Some(host) = host() else {
         return;
     };
@@ -4333,6 +4334,7 @@ fn relay_worker() {
         Force,
     }
     loop {
+        priority.keep();
         if cover_fence.is_none() && heat_on() {
             cover_fence = host.card_cover_fence();
         }
@@ -6293,6 +6295,15 @@ impl Host {
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
+        #[cfg(feature = "diagnostics")]
+        if let Some(f) = fetch.as_ref() {
+            let suspect = |shadow: &crate::shadow::Shadow, lo| f.suspects.wanted((shadow.id(), shadow.card_piece_of(lo)), false);
+            let ranges = pieces.iter().filter(|(shadow, lo, ..)| suspect(shadow, *lo)).map(|(shadow, lo, hi, _)| {
+                let start = shadow.span().0 as usize;
+                (start + lo, start + hi)
+            });
+            crate::clobber::suspects(ranges, check.is_some());
+        }
         if land::on() {
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
@@ -6401,6 +6412,8 @@ impl Host {
                     }
                 }
                 let mut hand_back = relay_hand_back(&back);
+                #[cfg(feature = "diagnostics")]
+                crate::clobber::landing(flights.iter().map(|f| f.number).max().unwrap_or(0));
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
                     if crate::land::on() {
@@ -6472,6 +6485,8 @@ impl Host {
                 }
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value);
+                    #[cfg(feature = "diagnostics")]
+                    crate::clobber::told();
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -11009,6 +11024,9 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        // (Not in it: without submissions sent ahead copies are put back too.)
+        #[cfg(feature = "diagnostics")]
+        crate::clobber::log(frames);
         crate::queue::behind_line(frames);
         crate::titletime::line(frames);
         card_clock_line(frames, ms);

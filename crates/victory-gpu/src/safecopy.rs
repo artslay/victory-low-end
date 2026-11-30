@@ -302,6 +302,53 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
     out
 }
 
+/// Where the card's byte, title memory's and the one `held` all differ, the
+/// card's goes into `held`: a [`merge`] then leaves the title's. How many.
+///
+/// The card's and not the title's, nor left: `held` is what the card has, as
+/// for a byte landed and written by the title afterwards. The next refresh
+/// finds title memory different and sends it up; left as it was, a title
+/// that writes the old value again would look as if it had written nothing,
+/// and the card's older byte would land over it.
+///
+/// (`held` is what was fetched, and that is what the card has but for a torn
+/// fetch, `VICTORY_FETCH_CHECK` off or the piece suspect: then, as with a
+/// torn byte landed, a title that writes the torn value sends nothing up.)
+fn keep_title_bytes(title: &[u8], card: &[u8], held: &mut [u8]) -> u64 {
+    let mut kept = 0;
+    for ((held, &card), &title) in held.iter_mut().zip(card).zip(title) {
+        if card != *held && title != *held && title != card {
+            *held = card;
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// [`keep_title_bytes`] ahead of a [`merge`] of the same stretch; none if
+/// title memory is not there.
+///
+/// # Safety
+/// As [`merge`]'s.
+// (Its two pages of stack, probed on entry, are not for `land::piece`'s frame,
+// which every piece has with the switch off too.)
+#[inline(never)]
+pub(crate) unsafe fn keep_title(title: *const u8, now: *const u8, held: *mut u8, len: usize) -> u64 {
+    // SAFETY: the caller's. `now` is copied: the card may be writing it, and
+    // what `held` takes must be what was compared.
+    unsafe {
+        if !differ(now, held, len) {
+            return 0;
+        }
+        let (mut card, mut there) = ([0u8; 4096], [0u8; 4096]);
+        std::ptr::copy_nonoverlapping(now, card[..len].as_mut_ptr(), len);
+        if !copy(there.as_mut_ptr(), title, len) {
+            return 0;
+        }
+        keep_title_bytes(&there[..len], &card[..len], std::slice::from_raw_parts_mut(held, len))
+    }
+}
+
 /// Whether the `len` bytes at `a` and `b` differ.
 ///
 /// # Safety
@@ -621,6 +668,32 @@ mod tests {
             let again = unsafe { merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, false) };
             assert_eq!(again, Merged { new: 0, dwords: 0, there: true });
         }
+    }
+
+    /// Every case of the three bytes: only where all differ is the title's
+    /// kept, and `held` has the card's then.
+    #[test]
+    fn a_title_byte_is_kept_where_all_three_differ() {
+        let mut held = [1u8, 1, 1, 1, 1];
+        // Nothing new; the card's alone; the title's alone; both the same; a conflict.
+        let (card, title) = ([1u8, 2, 1, 2, 2], [1u8, 1, 3, 2, 3]);
+        assert_eq!(keep_title_bytes(&title, &card, &mut held), 1);
+        assert_eq!(held, [1, 1, 1, 1, 2]);
+        assert_eq!(keep_title_bytes(&title, &card, &mut held), 0);
+        // The card has written it again since: again a conflict.
+        assert_eq!(keep_title_bytes(&title, &[1, 2, 1, 2, 4], &mut held), 1);
+        assert_eq!(held, [1, 1, 1, 1, 4]);
+    }
+
+    /// [`keep_title`] where title memory is not there: none kept, `held` as
+    /// it was.
+    #[test]
+    fn nothing_is_kept_of_missing_memory() {
+        assert!(on());
+        let (now, mut held) = ([2u8; 100], [1u8; 100]);
+        // SAFETY: arrays of 100 bytes; nothing is ever at address 16.
+        assert_eq!(unsafe { keep_title(std::ptr::without_provenance(16), now.as_ptr(), held.as_mut_ptr(), 100) }, 0);
+        assert_eq!(held, [1; 100]);
     }
 
     /// Title memory that is not there: what the card wrote stays to be

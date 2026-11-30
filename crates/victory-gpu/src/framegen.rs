@@ -17,6 +17,11 @@
 //! overlay) into a small ring of RGBA8 textures and passes it to FSR's
 //! `Configure.hudless` so subtitles, HUD, and F3 stats are extracted cleanly
 //! without interpolation ghosting.
+//!
+//! `VICTORY_FRAMEGEN_WAIT=1` (off by default) lets the proxy's interpolation
+//! thread sleep on its fence instead of spinning. AMD's 3.1.7 proxy honours
+//! it only while it paces: after ten frames in a row of at most 100 ms, and
+//! with the next present more than 2 ms away.
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
@@ -67,7 +72,8 @@ const OK: u32 = 0;
 // THE SOFTWARE.
 
 // FidelityFX SDK v2.4.0: ffx_api.h, ffx_framegeneration.h,
-// ffx_api_dx12.h, and dx12/ffx_api_framegeneration_dx12.h.
+// ffx_api_dx12.h, dx12/ffx_api_framegeneration_dx12.h, and
+// ffx_framegeneration_api_types.h.
 const BACKEND_DX12: u64 = 2;
 const GET_VERSIONS: u64 = 4;
 const OVERRIDE_VERSION: u64 = 5;
@@ -78,7 +84,9 @@ const PREPARE: u64 = 0x2000c;
 const VERSION: u64 = 0x2000e;
 const SWAPCHAIN_CREATE: u64 = 0x30006;
 const SWAPCHAIN_WAIT: u64 = 0x30007;
+const SWAPCHAIN_KEY_VALUE: u64 = 0x30008;
 const SWAPCHAIN_VERSION: u64 = 0x3000b;
+const KEY_FRAME_PACING_TUNING: u64 = 2;
 const RGBA8_UNORM: u32 = 10;
 /// Display-resolution motion vectors, motion-vector jitter cancellation,
 /// inverted depth, and infinite depth. The upscale HDR flag is separate.
@@ -142,6 +150,23 @@ struct SwapchainDesc {
     fullscreen_desc: *const c_void,
     factory: *mut c_void,
     queue: *mut c_void,
+}
+
+#[repr(C)]
+struct KeyValue {
+    header: Header,
+    key: u64,
+    value: u64,
+    ptr: *const c_void,
+}
+
+#[repr(C)]
+struct FramePacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_on_fence: bool,
 }
 
 #[repr(C)]
@@ -225,6 +250,16 @@ const _: () = {
     assert!(offset_of!(SwapchainDesc, output) == 16);
     assert!(offset_of!(SwapchainDesc, desc) == 32);
     assert!(offset_of!(SwapchainDesc, queue) == 56);
+    assert!(size_of::<KeyValue>() == 40);
+    assert!(offset_of!(KeyValue, key) == 16);
+    assert!(offset_of!(KeyValue, value) == 24);
+    assert!(offset_of!(KeyValue, ptr) == 32);
+    assert!(size_of::<FramePacingTuning>() == 20);
+    assert!(offset_of!(FramePacingTuning, safety_margin_ms) == 0);
+    assert!(offset_of!(FramePacingTuning, variance_factor) == 4);
+    assert!(offset_of!(FramePacingTuning, allow_hybrid_spin) == 8);
+    assert!(offset_of!(FramePacingTuning, hybrid_spin_time) == 12);
+    assert!(offset_of!(FramePacingTuning, allow_wait_on_fence) == 16);
     assert!(size_of::<Create>() == 40);
     assert!(offset_of!(Create, display) == 20);
     assert!(offset_of!(Create, max_render) == 28);
@@ -427,6 +462,27 @@ impl Context {
         unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
     }
 
+    /// The fence wait of a proxy swap chain's context (`VICTORY_FRAMEGEN_WAIT`).
+    fn wait_on_fence(&self) -> u32 {
+        // The call sets all five, so the others are the SDK's defaults.
+        let tuning = FramePacingTuning {
+            safety_margin_ms: 0.1,
+            variance_factor: 0.1,
+            allow_hybrid_spin: false,
+            hybrid_spin_time: 2,
+            allow_wait_on_fence: true,
+        };
+        let mut desc = KeyValue {
+            header: header(SWAPCHAIN_KEY_VALUE),
+            key: KEY_FRAME_PACING_TUNING,
+            value: 0,
+            ptr: std::ptr::from_ref(&tuning).cast(),
+        };
+        // SAFETY: our context and the matching description; the SDK copies
+        // the tuning during the call.
+        unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
+    }
+
     fn dispatch(&self, desc: &mut Header) -> u32 {
         // SAFETY: our context and the matching description.
         unsafe { (self.api.dispatch)(&mut { self.handle }, desc) }
@@ -573,6 +629,14 @@ impl Presentation {
             return None;
         }
         tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
+        if std::env::var_os("VICTORY_FRAMEGEN_WAIT").is_some_and(|v| v == "1") {
+            let code = proxy.wait_on_fence();
+            if code == OK {
+                tracing::info!("FidelityFX frame generation: fence wait on (VICTORY_FRAMEGEN_WAIT)");
+            } else {
+                tracing::warn!(code, "FidelityFX frame generation: no fence wait; going on without it");
+            }
+        }
         Some((
             swap_chain,
             Self {
@@ -967,6 +1031,34 @@ mod tests {
         let dir = std::env::temp_dir().join("victory-no-framegen");
         let _ = std::fs::create_dir_all(&dir);
         assert!(load(&dir, false).unwrap_err().contains(DLL));
+    }
+
+    #[test]
+    fn the_fence_wait_goes_by_pointer_with_the_other_tunings_at_their_defaults() {
+        unsafe extern "C" fn create(_: *mut *mut c_void, _: *mut Header, _: *const c_void) -> u32 {
+            1
+        }
+        unsafe extern "C" fn destroy(_: *mut *mut c_void, _: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn refuse(_: *mut *mut c_void, _: *mut Header) -> u32 {
+            1
+        }
+        unsafe extern "C" fn configure(ctx: *mut *mut c_void, desc: *mut Header) -> u32 {
+            // SAFETY: wait_on_fence passes its context's handle and a live KeyValue.
+            let (ctx, desc) = unsafe { (*ctx, &*desc.cast::<KeyValue>()) };
+            if ctx as usize != 0x1000 || desc.header.kind != 0x30008 || !desc.header.next.is_null() || desc.key != 2 || desc.value != 0 {
+                return 2;
+            }
+            // SAFETY: the payload of this key is a live FramePacingTuning.
+            let t = unsafe { &*desc.ptr.cast::<FramePacingTuning>() };
+            let defaults = t.safety_margin_ms == 0.1 && t.variance_factor == 0.1 && !t.allow_hybrid_spin && t.hybrid_spin_time == 2;
+            if defaults && t.allow_wait_on_fence { OK } else { 3 }
+        }
+
+        static SDK: Api = Api { create, destroy, configure, query: refuse, dispatch: refuse, legacy_providers: None };
+        let proxy = Context { api: &SDK, handle: std::ptr::without_provenance_mut(0x1000) };
+        assert_eq!(proxy.wait_on_fence(), OK);
     }
 
     #[test]

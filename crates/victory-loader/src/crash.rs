@@ -42,6 +42,19 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
     let _ = SAVE.set(ranges);
 }
 
+/// What else a report of an unhandled exception says ([`note_on_crash`]).
+#[cfg(feature = "diagnostics")]
+static NOTE: std::sync::OnceLock<fn(&[usize]) -> String> = std::sync::OnceLock::new();
+
+/// Debugging aid: `note` is given the registers of an unhandled exception
+/// (and the address an access violation was at); what it returns, whole
+/// lines, goes into the report. It is called in the crashing thread: it must
+/// wait for nothing.
+#[cfg(feature = "diagnostics")]
+pub fn note_on_crash(note: fn(&[usize]) -> String) {
+    let _ = NOTE.set(note);
+}
+
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -623,6 +636,21 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
+        #[cfg(feature = "diagnostics")]
+        if let Some(note) = NOTE.get() {
+            let c = context;
+            let registers = [
+                c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rsp, c.Rbp, c.R8, c.R9, c.R10, c.R11,
+                c.R12, c.R13, c.R14, c.R15,
+            ];
+            let mut addresses = registers.map(|r| r as usize).to_vec();
+            if code == EXCEPTION_ACCESS_VIOLATION {
+                addresses.push(p[1]);
+            }
+            let note = note(&addresses);
+            eprint!("{note}");
+            text.push_str(&note);
+        }
         append_to_log(&text);
     }
     #[cfg(feature = "diagnostics")]
@@ -727,10 +755,11 @@ fn module_of(address: usize) -> Option<String> {
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
-/// reserved but never committed, a guard page, or the protection the access
-/// broke (with the module, for an image's pages). Each points at a different
-/// cause: a wild pointer, an allocation whose commit failed, a stack
-/// overrun, a write to code or constants.
+/// reserved but not committed now (it may have been: the query knows no
+/// history), a guard page, or the protection the access broke (with the
+/// module, for an image's pages). Each points at a different cause: a wild
+/// pointer, a commit that failed or was undone, a stack overrun, a write to
+/// code or constants.
 fn memory_at(address: usize) -> String {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
@@ -748,7 +777,7 @@ fn memory_at(address: usize) -> String {
     }
     let protect = match info.State {
         MEM_FREE => return "nothing mapped there".into(),
-        MEM_RESERVE => return "reserved, never committed".into(),
+        MEM_RESERVE => return "reserved, not committed now".into(),
         _ if info.Protect & PAGE_GUARD != 0 => return "a guard page".into(),
         _ => match info.Protect & 0xff {
             PAGE_NOACCESS => "no access".into(),
@@ -906,7 +935,7 @@ mod tests {
             page(3, PAGE_NOACCESS);
             base as usize
         };
-        assert_eq!(memory_at(base + 8), "reserved, never committed");
+        assert_eq!(memory_at(base + 8), "reserved, not committed now");
         assert_eq!(memory_at(base + 0x1008), "read-only");
         assert_eq!(memory_at(base + 0x2008), "a guard page");
         assert_eq!(memory_at(base + 0x3008), "no access");

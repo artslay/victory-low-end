@@ -2328,6 +2328,8 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not a candidate again until its next use: each look sorted and locked every copy ever let go.
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None

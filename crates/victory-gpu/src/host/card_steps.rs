@@ -106,12 +106,37 @@ fn placed_order() -> bool {
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
+/// Why [`plan`] refuses for [`most`].
+const TOO_MANY: &str = "too many steps depend on it";
+
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
 
-/// The most steps of a submission done this way.
+/// The most steps of a submission done this way without `VICTORY_STEPS_MORE`,
+/// and the most copies on the card of one with more ([`too_long`]).
 const MOST: usize = 12288;
+
+/// With it.
+const MOST_MORE: usize = 20000;
+
+/// The most steps of a submission done this way (`VICTORY_STEPS_MORE`; 0:
+/// [`MOST`]).
+///
+/// Above 7,000 draws a frame 0.2 to 0.3 submissions a frame had 12,300 to
+/// 18,100 steps (one in runs s12 to s14 had 20,600), and each was refused and
+/// stood 15 to 23 ms until the flights had landed.
+fn most() -> usize {
+    if crate::toggled!("VICTORY_STEPS_MORE") { MOST_MORE } else { MOST }
+}
+
+/// Whether a submission with more than [`MOST`] steps is refused for what it
+/// comes to on the card: `copies` of `bytes`. A fill of a slot whose place is
+/// read already is a descriptor only. So what is taken past [`MOST`] makes a
+/// list no longer than [`MOST`] steps already could.
+fn too_long(steps: usize, copies: usize, bytes: u64) -> bool {
+    steps > MOST && (copies > MOST || bytes > 2 * BETWEEN)
+}
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -300,8 +325,10 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
-            return Err("too many steps depend on it");
+        let count = taken.iter().filter(|t| **t).count();
+        if count > most() {
+            OVER_MOST.store(count, Ordering::Relaxed);
+            return Err(TOO_MANY);
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.
@@ -623,6 +650,65 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// The steps of the last plan refused for [`most`], as far as it had come (the
+/// rest is not looked for): only for the frame-rate line.
+static OVER_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Submissions refused for one reason since the last frame-rate line. Their
+/// number alone ([`DONE`]) does not say which check is at fault.
+struct Refused {
+    why: &'static str,
+    times: u64,
+    /// The lists of these submissions, and the steps planned (none if the plan
+    /// itself refused).
+    lists: u64,
+    steps: u64,
+    /// The last one's sizes, for the reasons that are a cap.
+    cap: String,
+}
+
+/// By reason. (A lock: less than one refusal a frame.)
+static REFUSED: Mutex<Vec<Refused>> = Mutex::new(Vec::new());
+
+/// What a refused submission had come to in [`Host::take_steps`].
+#[derive(Default)]
+struct Reached {
+    steps: usize,
+    cap: String,
+}
+
+fn count_refused(all: &mut Vec<Refused>, why: &'static str, lists: usize, reached: Reached) {
+    // (By value: the same text may stand at several addresses.)
+    let at = all.iter().position(|r| r.why == why).unwrap_or_else(|| {
+        all.push(Refused { why, times: 0, lists: 0, steps: 0, cap: String::new() });
+        all.len() - 1
+    });
+    let r = &mut all[at];
+    r.times += 1;
+    r.lists += lists as u64;
+    r.steps += reached.steps as u64;
+    r.cap = reached.cap;
+}
+
+/// The reasons per frame, most frequent first, for the frame-rate line (empty
+/// without refusals).
+fn refused_line(mut all: Vec<Refused>, frames: f64) -> String {
+    if all.is_empty() {
+        return String::new();
+    }
+    all.sort_by_key(|r| std::cmp::Reverse(r.times));
+    let split: Vec<String> = all
+        .iter()
+        .map(|r| {
+            let each = |n: u64| n as f64 / r.times as f64;
+            let steps = if r.steps > 0 { format!(", {:.0} steps", each(r.steps)) } else { String::new() };
+            let cap = if r.cap.is_empty() { String::new() } else { format!("; last: {}", r.cap) };
+            format!("{} {:.2} ({:.1} lists{steps} each{cap})", r.why, r.times as f64 / frames, each(r.lists))
+        })
+        .collect();
+    format!(" ({})", split.join(", "))
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -677,10 +763,11 @@ impl Host {
             (line.written.clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
+        let mut reached = Reached::default();
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, &mut reached)
         };
         match taken {
             Ok(taken) => taken,
@@ -688,16 +775,28 @@ impl Host {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
+                count_refused(&mut REFUSED.lock().unwrap_or_else(|e| e.into_inner()), why, runs.len(), reached);
                 None
             }
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    /// `reached`: how far it had come, for the frame-rate line, if it refuses.
+    fn take_steps(
+        &self,
+        written: &[(usize, usize)],
+        runs: &[&HostList],
+        reached: &mut Reached,
+    ) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let chosen = plan(&does, stage(), placed_order(), &mut None).inspect_err(|&why| {
+            if why == TOO_MANY {
+                let steps = OVER_MOST.load(Ordering::Relaxed);
+                reached.cap = format!("at least {steps} steps of {}, {} ranges written", most(), written.len());
+            }
+        })?;
+        reached.steps = chosen.len();
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -720,6 +819,8 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
+        // The copies out of the buffer between, and their bytes.
+        let (mut copied_out, mut bytes_out) = (0, 0);
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -743,6 +844,12 @@ impl Host {
                 Some(&at) => at,
                 None => {
                     if end + len as u64 > BETWEEN {
+                        reached.cap = format!(
+                            "at least {} places, {} bytes of {BETWEEN}, {} ranges written",
+                            places.len() + 1,
+                            end + len as u64,
+                            written.len()
+                        );
                         return Err("too much at once");
                     }
                     if !mapped(src, src + len, &mut room) {
@@ -780,6 +887,15 @@ impl Host {
                     None => continue,
                 },
             };
+            if !matches!(to, To::Slot(..)) {
+                copied_out += 1;
+                bytes_out += len as u64;
+            }
+            let (copies, bytes) = (places.len() + copied_out, end + bytes_out);
+            if too_long(chosen.len(), copies, bytes) {
+                reached.cap = format!("at least {copies} copies of {MOST}, {bytes} bytes of {}", 2 * BETWEEN);
+                return Err("too many copies on the card");
+            }
             ops.push(Op {
                 from: (from, src),
                 len,
@@ -912,14 +1028,16 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let refused = std::mem::take(&mut *REFUSED.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited{}",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        refused_line(refused, frames),
     );
     #[cfg(feature = "diagnostics")]
     {
@@ -1143,6 +1261,33 @@ mod tests {
         assert!(plan(&[copy(1000, 1050, 100, true)], 2, true, &mut None).is_err());
         assert!(plan(&[taken], 1, true, &mut None).is_err());
         assert!(plan(&[fill(1000, 4, true), copy(1000, 5000, 100, false)], 1, true, &mut None).is_err());
+    }
+
+    /// As many steps as are allowed are taken, not one more, and past
+    /// [`MOST`] only if the card's list stays as short as before.
+    #[test]
+    fn more_steps_make_no_longer_list() {
+        let same = |n: usize| plan(&vec![fill(0, 64, true); n], 2, true, &mut None);
+        assert_eq!(same(most()).map(|taken| taken.len()), Ok(most()));
+        assert_eq!(same(most() + 1), Err(TOO_MANY));
+        // (Without the switch nothing is refused that was not.)
+        assert!(!too_long(MOST, 2 * MOST, u64::MAX));
+        assert!(!too_long(MOST_MORE, MOST, 2 * BETWEEN));
+        assert!(too_long(MOST + 1, MOST + 1, 0));
+        assert!(too_long(MOST + 1, 1, 2 * BETWEEN + 1));
+    }
+
+    /// Refusals are counted by the text of their reason, the most frequent
+    /// first.
+    #[test]
+    fn refusals_are_told_apart_by_reason() {
+        assert_eq!(refused_line(Vec::new(), 2.0), "");
+        let mut all = Vec::new();
+        let same: &'static str = String::from("b").leak();
+        count_refused(&mut all, "a", 3, Reached::default());
+        count_refused(&mut all, "b", 1, Reached { steps: 10, cap: "x".into() });
+        count_refused(&mut all, same, 2, Reached { steps: 30, cap: "y".into() });
+        assert_eq!(refused_line(all, 2.0), " (b 1.00 (1.5 lists, 20 steps each; last: y), a 0.50 (3.0 lists each))");
     }
 
     #[test]

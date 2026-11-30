@@ -69,6 +69,24 @@ pub(crate) fn skip_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
 }
 
+/// Whether a byte the title wrote since `held` was taken stays where the
+/// card changed it too (`VICTORY_TITLE_WINS=1`, experimental, off by
+/// default; [`crate::safecopy::keep_title`]). Which of the two is newer is
+/// not known. Only what lands here ([`on`]), and not:
+/// - a title write `held` has taken already (a refresh,
+///   `Shadow::merge_under_writes`): it looks like no write, and the card's
+///   byte lands as ever;
+/// - a title write between the look and the merge's store;
+/// - what another copy landed, or the runtime wrote, and this copy has not
+///   taken: it passes for the title's and is kept, but for another copy's
+///   landing in the same block and job beside the guards. Kept too where that
+///   copy shows the same memory at another title address, or is in the PC's
+///   memory.
+fn title_wins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_WINS").is_some_and(|v| v == "1"))
+}
+
 /// Since the last frame-rate line; microseconds first.
 pub(crate) mod stat {
     /// Which pieces to fetch; their list recorded and sent.
@@ -118,7 +136,9 @@ pub(crate) mod stat {
     /// Card plans, our lists and descriptor slots given back
     /// (`VICTORY_TELL_EARLY`: after the title is told).
     pub(crate) const LISTS: usize = 26;
-    pub(crate) const COUNT: usize = 27;
+    /// Bytes the title kept ([`super::title_wins`]).
+    pub(crate) const KEPT: usize = 27;
+    pub(crate) const COUNT: usize = 28;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -198,6 +218,13 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
     );
+    if title_wins() {
+        tracing::info!(
+            "title bytes kept against landings since the last line (VICTORY_TITLE_WINS=1; only where title memory, the card and what \
+             the copy held all differ): {:.0}",
+            s[stat::KEPT] * frames
+        );
+    }
 }
 
 /// Threads kept for landing, and the work they are at.
@@ -570,10 +597,10 @@ pub(crate) unsafe fn piece(
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy, title_wins()) }
 }
 
-/// [`piece`], and whether a view of ours is looked for.
+/// [`piece`], whether a view of ours is looked for, and [`title_wins`].
 ///
 /// # Safety
 /// [`piece`]'s.
@@ -587,6 +614,7 @@ unsafe fn piece_at(
     notes: &mut Notes,
     beside: bool,
     copy: *const crate::shadow::Shadow,
+    wins: bool,
 ) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
@@ -625,12 +653,36 @@ unsafe fn piece_at(
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
+    // (What another copy just landed in the block is no write of the title's.)
+    let wins = wins && !notes.landed.iter().any(|l| l.0 == title / BLOCK && l.1 != copy && !l.1.is_null());
+    let mut kept = 0u64;
+    // (`take`: a piece fetched from a copy in the card's memory.)
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: null, or a copy the job holds (as [`Notes::flush`]).
+    let mut look = crate::clobber::Look::begin(take, unsafe { copy.as_ref() });
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
             return;
         }
+        let mut kept_here = 0;
+        let mut keep = || {
+            if wins {
+                // SAFETY: as the merge below.
+                kept_here += unsafe { crate::safecopy::keep_title(into.wrapping_add(from) as *const u8, now.add(from), held.add(from), n) };
+            }
+        };
+        // (Ahead of `see`: what is kept is not lost, and not landed.)
+        keep();
+        #[cfg(feature = "diagnostics")]
+        let mut see = || {
+            // SAFETY: as the merge below, which reads the same.
+            look.as_mut()
+                .is_none_or(|l| unsafe { l.page(title + from, into.wrapping_add(from) as *const u8, now.add(from), held.add(from), n) })
+        };
+        #[cfg(feature = "diagnostics")]
+        let mut seen = see();
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
@@ -641,6 +693,11 @@ unsafe fn piece_at(
             // taken as the caller says.
             let mut put = done.dwords;
             let again = crate::watch::again_after_change(since, || {
+                keep();
+                #[cfg(feature = "diagnostics")]
+                if !seen {
+                    seen = see();
+                }
                 done = merge(false);
                 put += done.dwords;
                 done.there
@@ -656,7 +713,10 @@ unsafe fn piece_at(
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);
-        if done.new > 0 {
+        kept += kept_here;
+        // (Kept bytes are noted too: the next refresh takes them for the card
+        // even if nothing else tells of the title's write.)
+        if done.new > 0 || kept_here > 0 {
             new_pages += 1;
             if beside.is_some() {
                 let page = (title + from) / PAGE;
@@ -675,6 +735,10 @@ unsafe fn piece_at(
         // block then has two.
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
+        if kept > 0 {
+            // The copy has not the title's bytes there.
+            notes.landed.push((title / BLOCK, std::ptr::null()));
+        }
     }
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
@@ -682,6 +746,9 @@ unsafe fn piece_at(
     count(stat::NEW_BLOCKS, blocks);
     count(stat::DWORDS, dwords);
     count(stat::MISSING, missing);
+    if kept > 0 {
+        count(stat::KEPT, kept);
+    }
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
     dwords * 4

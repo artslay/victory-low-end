@@ -34,6 +34,10 @@ São cerca de 9 quadros renderizados por segundo no meio. A geração de quadros
 - Menos espera e disputa de travas nas threads que traduzem as listas do título, e buffers reaproveitados em vez de criados a cada quadro.
 - O trabalho do upscaler escrito na própria sequência da lista, sem o título esperar por ele.
 - Upscaler e geração de quadros do FidelityFX de PC (você fornece as DLLs da AMD).
+- Áudio: o decodificador XMA passa na frente das outras threads (ficava sem a vez em 4C/8T ocupados), e decodifica e
+  calcula o reverb com menos CPU. Compilado e com testes de unidade; ainda não julgado de ouvido no jogo.
+- Uma tabela que crescia cerca de 800 MB em 17 minutos no mundo (visões que só diferiam em bytes sem uso) não deve mais
+  crescer assim. Ainda não medido numa sessão longa.
 - Contador de fps que conta os quadros gerados (`VICTORY_FPS=1`, F3 esconde).
 - `scripts\play-low-end.cmd`: todos os ajustes da rodada medida num arquivo só.
 
@@ -73,7 +77,7 @@ GPL-3.0, como os projetos de origem; os autores mantêm seus direitos. Código o
 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
 [RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN) e
 [victory-rdna4-0326](https://github.com/HexNomad23/victory-rdna4-0326), ScarlettPort (ZigZagBoi1 e colaboradores),
-[XCL](https://github.com/ivall/xcl), DoubleGhosty (export do Agility SDK), DexNom/VIctory e beloooo (FSR de PC),
+[foxhound](https://github.com/readmet3xt-lab/foxhound), [XCL](https://github.com/ivall/xcl), DoubleGhosty (export do Agility SDK), DexNom/VIctory e beloooo (FSR de PC),
 VIctory AMD (eikkapine) e avatarmanz. As definições do FidelityFX SDK são da AMD, sob licença MIT.
 
 ---

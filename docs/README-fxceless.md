@@ -314,6 +314,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
+| `VICTORY_CLOBBER=1` | counts title writes that copying shader writes back is about to overwrite (only writes the layer's copy had not taken yet: none counted does not clear the copying), and names the last ones near the registers in a crash report; the bytes are told by class (title alone: no landing put that byte, so the title or a runtime write that is no landing did; overlap: another copy's landing did, or the title the same value; unknown), and the pages that lost most every 60 s and in a crash report; with `VICTORY_FETCH_CHECK=1` suspect fetches are told apart |
+| `VICTORY_TITLE_WINS=1` | experimental: where the title wrote a byte the card's copy had not taken yet and the card changed it too, landing (`VICTORY_LAND`) keeps the title's byte, and the next refresh sends it to the card; which of the two is newer is not known, so a shader's result can be lost, as can what another copy of the same memory (also at another address) landed there; a title write the copy had taken already is still overwritten; the frame-rate lines count the bytes kept (every build) |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
 | `VICTORY_D3D12_DEBUG=1` | host debug layer |

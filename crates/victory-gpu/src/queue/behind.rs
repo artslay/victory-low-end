@@ -57,6 +57,11 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// Diagnostic (`VICTORY_LANE_WHY`): the part of [`WHY`] the line's idle
+    /// time goes to while it stands at `ask`; `None`: it is met.
+    fn cause(ask: &Self::Ask) -> Option<usize> {
+        (!Self::met(ask)).then_some(AT_NOTHING)
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -270,9 +275,44 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// With nothing asked for (else `None`), the part of [`WHY`] this thread's
+    /// idle time goes to now: lists not translated if a head stands at them,
+    /// else what the oldest head not met stands at. (A value or a fence not
+    /// met is mostly what the work behind another queue's lists will write:
+    /// the lists are what is waited for, whichever head is older. Tested
+    /// outside the lock, as [`Lane::step`] does.)
+    fn standing(&self) -> Option<usize> {
+        let asks: Vec<W::Ask> = {
+            let state = self.lock();
+            if state.asked != state.served {
+                return None;
+            }
+            if state.items.is_empty() {
+                return Some(EMPTY);
+            }
+            let mut queues: Vec<usize> = Vec::new();
+            let mut heads: Vec<&Entry<W>> = Vec::new();
+            for e in &state.items {
+                if !queues.contains(&e.queue) {
+                    queues.push(e.queue);
+                    heads.push(e);
+                }
+            }
+            heads.iter().filter_map(|e| e.what.ask()).collect()
+        };
+        let causes: Vec<usize> = asks.iter().filter_map(W::cause).collect();
+        let lists = causes.iter().find(|c| matches!(**c, LISTS_QUEUED | LISTS_TRANSLATED));
+        Some(lists.or(causes.first()).copied().unwrap_or(AT_NOTHING))
+    }
+
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let why = crate::list::thin::why();
+        let mut cycles = 0;
         loop {
+            // (Every wake, the one each millisecond too, comes by here: a
+            // stretch that changes cause is split.)
+            let standing = why.then(|| (Instant::now(), self.standing()));
             let (asked, limit) = {
                 let mut state = self.lock();
                 // `VICTORY_TITLE_TIME`: how long this thread is idle, with
@@ -300,10 +340,23 @@ impl<W: Work> Lane<W> {
                     let why = if looked { crate::titletime::WOKEN_LOOK } else { state.woken };
                     crate::titletime::lane_idle(idle.elapsed().as_nanos() as u64, empty, why);
                 }
+                if let Some((began, Some(cause))) = standing {
+                    WHY[cause].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+                }
                 (state.asked, state.next)
             };
             let working = crate::titletime::now();
-            self.look(limit);
+            // (Counted step by step, as `go` is: the line is made in a
+            // present's step, in the middle of a look.)
+            let mut looking = why.then(Instant::now);
+            self.look(limit, || {
+                if let Some(looking) = &mut looking {
+                    let (now, ran) = (Instant::now(), crate::list::thin::thread_cycles());
+                    WHY[LOOKING].fetch_add(now.duration_since(*looking).as_nanos() as u64, Relaxed);
+                    WHY[THREAD_CYCLES].fetch_add(ran - cycles, Relaxed);
+                    (*looking, cycles) = (now, ran);
+                }
+            });
             if let Some(working) = working {
                 crate::titletime::lane_worked(working.elapsed().as_nanos() as u64);
             }
@@ -314,9 +367,14 @@ impl<W: Work> Lane<W> {
         }
     }
 
-    /// Does what is free to run of the entries before number `limit`.
-    pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+    /// Does what is free to run of the entries before number `limit`; `each`
+    /// is called behind each step.
+    pub(super) fn look(&self, limit: u64, mut each: impl FnMut()) {
+        while {
+            let more = self.step(limit);
+            each();
+            more
+        } {}
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -565,6 +623,17 @@ impl Work for Job {
         }
     }
 
+    fn cause(ask: &Ask) -> Option<usize> {
+        match ask {
+            Ask::Wait(..) => (!Self::met(ask)).then_some(AT_FENCE),
+            // (Not `super::value_met`, which may settle flights: that would
+            // wait for the card here and change what is measured.)
+            Ask::Value(wait) => (!wait.met()).then_some(AT_VALUE),
+            Ask::Lists(recordings) => (!Self::met(ask))
+                .then(|| if crate::list::thin::any_queued(recordings) { LISTS_QUEUED } else { LISTS_TRANSLATED }),
+        }
+    }
+
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
     }
@@ -633,6 +702,7 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        let cycles = crate::list::thin::why().then(crate::list::thin::thread_cycles);
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
@@ -707,6 +777,9 @@ impl Work for Job {
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        if let Some(cycles) = cycles {
+            WHY[GO_CYCLES].fetch_add(crate::list::thin::thread_cycles() - cycles, Relaxed);
+        }
     }
 }
 
@@ -734,6 +807,74 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+
+/// With `VICTORY_LANE_WHY=1`, since the last line: the nanoseconds our thread
+/// was idle, by [`Lane::standing`] (nothing not met any more when it was
+/// looked at, the line empty, lists one of which no thread has taken up,
+/// lists being translated, a memory value, a fence), the nanoseconds in looks
+/// ([`Lane::step`]), and the cycles the thread ran in [`Work::go`] and in all.
+/// (Idle at a value: one no flight in the air will write. Waiting for a
+/// flight that may write it is done in the look.)
+static WHY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const AT_NOTHING: usize = 0;
+const EMPTY: usize = 1;
+const LISTS_QUEUED: usize = 2;
+const LISTS_TRANSLATED: usize = 3;
+const AT_VALUE: usize = 4;
+const AT_FENCE: usize = 5;
+const LOOKING: usize = 6;
+const GO_CYCLES: usize = 7;
+const THREAD_CYCLES: usize = 8;
+
+/// The process's processor time so far (user and kernel), in microseconds.
+fn process_micros() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own process and four valid out pointers.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    [kernel, user].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10).sum()
+}
+
+/// The line of `VICTORY_LANE_WHY`; `worked`: [`BUSY`] of it, in milliseconds
+/// a frame.
+fn why_line(frames: f64, worked: f64) {
+    static LAST: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+    let s: Vec<f64> = WHY.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    let [thin_cycles, thin_ns] = crate::list::thin::why_taken();
+    // SAFETY: only reads the time stamp.
+    let now = (Instant::now(), unsafe { std::arch::x86_64::_rdtsc() }, process_micros());
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    // (The first time there is no time stamp to get the rate from.)
+    let Some(last) = last else { return };
+    let micros = now.0.duration_since(last.0).as_micros() as f64;
+    let cycles_a_ms = (now.1 - last.1) as f64 / micros * 1000.0;
+    let ms = |i: usize| s[i] / 1e6 / frames;
+    let on_cpu = |cycles: f64| cycles / cycles_a_ms / frames;
+    tracing::info!(
+        "lane why, per frame (VICTORY_LANE_WHY): idle: line empty {:.1} ms / at lists not translated {:.1} ms (queued {:.1}, being \
+         translated {:.1}) / at a memory value no flight in the air will write {:.1} ms / at a fence {:.1} ms / met since the \
+         look {:.1} ms; look() {:.1} ms wall (waits for the card in it); \
+         worked {:.1} ms on-CPU (of {:.1} ms wall); thread {:.1} ms on-CPU; thin {:.1} ms on-CPU (of {:.1} ms wall, all threads); \
+         process CPU {:.1} of {}",
+        ms(EMPTY),
+        ms(LISTS_QUEUED) + ms(LISTS_TRANSLATED),
+        ms(LISTS_QUEUED),
+        ms(LISTS_TRANSLATED),
+        ms(AT_VALUE),
+        ms(AT_FENCE),
+        ms(AT_NOTHING),
+        ms(LOOKING),
+        on_cpu(s[GO_CYCLES]),
+        worked,
+        on_cpu(s[THREAD_CYCLES]),
+        on_cpu(thin_cycles),
+        thin_ns / 1e6 / frames,
+        (now.2 - last.2) as f64 / micros,
+        std::thread::available_parallelism().map_or(0, |n| n.get())
+    );
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -970,6 +1111,9 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    if crate::list::thin::why() {
+        why_line(frames, ms(BUSY));
+    }
 }
 
 #[cfg(test)]
@@ -1002,6 +1146,15 @@ mod tests {
         }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
+        }
+        /// (A wait for 1 stands for one at a memory value, one for 3 for one
+        /// at lists.)
+        fn cause(ask: &(usize, u64)) -> Option<usize> {
+            (!T::met(ask)).then_some(match ask.1 {
+                1 => AT_VALUE,
+                3 => LISTS_TRANSLATED,
+                _ => AT_FENCE,
+            })
         }
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
@@ -1133,7 +1286,46 @@ mod tests {
 
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
-        lane.look(limit);
+        lane.look(limit, || ());
+    }
+
+    /// The line's idle time goes to what the oldest head not met stands at,
+    /// to lists first whichever head is older, and to nothing while a look is
+    /// asked for.
+    #[test]
+    fn idle_time_goes_to_lists_then_the_oldest_head_not_met() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (f, g) = (fence(), fence());
+        assert_eq!(lane.standing(), Some(EMPTY));
+        // (Queue 1 stands at its first wait, not at the one behind it.)
+        lane.push(1, [T::Wait(f, 1), T::Wait(f, 9)]);
+        lane.push(2, [T::Wait(g, 2), T::Run("run", log.clone())]);
+        assert_eq!(lane.standing(), None, "not looked at yet");
+        let looked = || {
+            look(&lane);
+            let mut state = lane.lock();
+            state.served = state.asked;
+        };
+        looked();
+        assert_eq!(lane.standing(), Some(AT_VALUE));
+        // Met, not looked at yet: the next oldest, then nothing.
+        crate::fence::set(f as This, 1);
+        assert_eq!(lane.standing(), Some(AT_FENCE));
+        crate::fence::set(g as This, 2);
+        assert_eq!(lane.standing(), Some(AT_NOTHING));
+        looked();
+        assert_eq!(lane.standing(), Some(AT_FENCE), "the second wait of queue 1");
+        // A younger head stands at lists: what the older one waits for may be
+        // behind them.
+        lane.push(2, [T::Wait(g, 3)]);
+        looked();
+        assert_eq!(lane.standing(), Some(LISTS_TRANSLATED));
+        crate::fence::set(g as This, 3);
+        assert_eq!(lane.standing(), Some(AT_FENCE));
+        crate::fence::set(f as This, 9);
+        looked();
+        assert_eq!(lane.standing(), Some(EMPTY));
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only
@@ -1173,7 +1365,7 @@ mod tests {
         // What came after the look was asked for is not touched.
         let limit = lane.lock().next;
         lane.push(1, [part("later")]);
-        lane.look(limit);
+        lane.look(limit, || ());
         assert_eq!(
             *log.lock().unwrap(),
             ["a+b+c", "other queue+behind a's signal", "d", "held", "present", "next frame"],

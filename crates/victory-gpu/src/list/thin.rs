@@ -272,6 +272,43 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// Diagnostic (`VICTORY_LANE_WHY=1`; off when unset): one more line with the
+/// line of submissions says what its thread stands at while it is idle, and
+/// how much of the working time of it and of the translating threads was
+/// spent on a processor.
+pub(crate) fn why() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_WHY").is_some_and(|v| v == "1"))
+}
+
+/// With [`why`], since the last line: the cycles threads ran in
+/// [`Recording::translate_on`], and the nanoseconds it took.
+static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn why_taken() -> [f64; 2] {
+    [0, 1].map(|i| WHY[i].swap(0, Relaxed) as f64)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// The cycles this thread has run so far (at the rate of the processor's
+/// time stamp).
+pub(crate) fn thread_cycles() -> u64 {
+    let mut cycles = 0;
+    // SAFETY: our own thread and a valid out pointer.
+    unsafe { QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// Whether one of `recordings` is not translated and no thread has taken it
+/// up (the others not done are being translated).
+pub(crate) fn any_queued(recordings: &[Arc<Recording>]) -> bool {
+    held(&READY).iter().any(|r| recordings.iter().any(|o| !o.done() && Arc::ptr_eq(r, o)))
+}
+
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -379,6 +416,7 @@ impl Recording {
 
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let cycles = why().then(thread_cycles);
         let began = std::time::Instant::now();
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
@@ -386,6 +424,10 @@ impl Recording {
         let (calls, closed) = tests::translate(back, stream);
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        if let Some(cycles) = cycles {
+            WHY[0].fetch_add(thread_cycles() - cycles, Relaxed);
+            WHY[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        }
         closed
     }
 

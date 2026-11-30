@@ -22,6 +22,7 @@ const TRAILER: u32 = 0xFFFF_ACE1;
 
 /// A complex radix-2 FFT of 2048 points.
 struct Fft {
+    /// Each stage's rotations in a row (stage `half` at `half - 1`), so its butterflies vectorize.
     cos: Vec<f32>,
     sin: Vec<f32>,
     rev: Vec<u16>,
@@ -32,9 +33,10 @@ fn fft() -> &'static Fft {
     FFT.get_or_init(|| {
         let bits = N.trailing_zeros();
         let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
-        let (cos, sin) = (0..N / 2)
-            .map(|k| {
-                let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
+        let (cos, sin) = (0..N.trailing_zeros())
+            .flat_map(|stage| (0..1usize << stage).map(move |k| (k, 1usize << stage)))
+            .map(|(k, half)| {
+                let a = -std::f64::consts::PI * k as f64 / half as f64;
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
@@ -53,22 +55,22 @@ impl Fft {
             }
         }
         let sign = if inverse { -1.0 } else { 1.0 };
-        let mut len = 2;
-        while len <= N {
-            let half = len / 2;
-            let step = N / len;
-            for start in (0..N).step_by(len) {
-                for k in 0..half {
-                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + half);
-                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
-                    re[b] = re[a] - br;
-                    im[b] = im[a] - bi;
-                    re[a] += br;
-                    im[a] += bi;
+        let mut half = 1;
+        while half < N {
+            let (cos, sin) = (&self.cos[half - 1..2 * half - 1], &self.sin[half - 1..2 * half - 1]);
+            for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+                let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
+                let a = ra.iter_mut().zip(ia);
+                let b = rb.iter_mut().zip(ib);
+                for (((ra, ia), (rb, ib)), (&c, &s)) in a.zip(b).zip(cos.iter().zip(sin)) {
+                    let (wr, wi) = (c, sign * s);
+                    let (br, bi) = (*rb * wr - *ib * wi, *rb * wi + *ib * wr);
+                    (*rb, *ib) = (*ra - br, *ia - bi);
+                    *ra += br;
+                    *ia += bi;
                 }
             }
-            len *= 2;
+            half *= 2;
         }
     }
 }
@@ -217,6 +219,20 @@ mod tests {
         for n in 0..B * 5 {
             let want: f32 = (0..=n).filter(|&m| n - m < ir.len()).map(|m| input[m] * ir[n - m]).sum();
             assert!((got[n] - want).abs() < 2e-3, "sample {n}: {} vs {want}", got[n]);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn convolve_throughput() {
+        for parts in [1usize, 20, 94, 400] {
+            let ir: Vec<f32> = (0..parts * B).map(|i| ((i % 13) as f32 - 6.0) / 100.0).collect();
+            let mut c = Convolver::new(&layout(&ir)).unwrap();
+            let input: Vec<f32> = (0..B).map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0).collect();
+            let mut out = vec![0f32; B];
+            let t = std::time::Instant::now();
+            for _ in 0..500 { c.process(std::hint::black_box(&input), &mut out, 1.0); std::hint::black_box(&out); }
+            println!("parts {parts}: {:.1} us a block", t.elapsed().as_secs_f64() * 1e6 / 500.0);
         }
     }
 
