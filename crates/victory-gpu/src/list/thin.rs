@@ -504,8 +504,6 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
-/// For the frame-rate line.
-
     pub(crate) fn for_external(this: This) -> Option<This> {
         if this.is_null() {
             return None;

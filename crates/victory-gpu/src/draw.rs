@@ -214,7 +214,7 @@ static IN_ORDER_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn in_order_note(late: bool) {
     let all = IN_ORDER_SEEN[0].fetch_add(1, Ordering::Relaxed) + 1;
     let late = IN_ORDER_SEEN[1].fetch_add(u64::from(late), Ordering::Relaxed) + u64::from(late);
-    if all % 16_384 == 0 {
+    if all.is_multiple_of(16_384) {
         tracing::info!(
             "indirect executions so far: {all}, {late} clamped anew as their arguments were written after their batch or window (VICTORY_INDIRECT_ORDER {})",
             if in_order() { "on" } else { "off" }
@@ -4083,6 +4083,8 @@ impl State {
         out
     }
 
+    // shortcut: not called, so ML frame generation (FSR 4) gets no camera; wire it when a card that has it is at hand.
+    #[allow(dead_code)]
     fn record_framegen_camera(&self, list: &HostList, pipeline: &HostPipeline) {
         if !crate::framegen::ml_enabled() {
             return;

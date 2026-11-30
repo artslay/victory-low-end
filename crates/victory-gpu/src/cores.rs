@@ -82,7 +82,7 @@ struct Reserved {
 fn reserve_of(records: &[(u32, u8, u8, u8)]) -> Option<Reserved> {
     let best = records.iter().map(|r| r.1).max()?;
     let cores = physical_of(records).len();
-    let core = records.iter().filter(|r| r.1 == best).map(|r| r.2).last()?;
+    let core = records.iter().filter(|r| r.1 == best).map(|r| r.2).next_back()?;
     (cores >= 3).then(|| Reserved { sets: records.iter().filter(|r| r.2 == core).map(|r| r.0).collect() })
 }
 
