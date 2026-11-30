@@ -152,14 +152,15 @@ fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> 
     };
     match CACHE.get() {
         Some(cache) => {
-            let build = if masked {
-                let mut key = blake3::Hasher::new();
-                key.update(&build());
-                key.update(b"pixel-mask");
-                *key.finalize().as_bytes()
-            } else {
-                build()
-            };
+            let mut build = build();
+            let mut also = |what: &[u8]| build = *blake3::Hasher::new().update(&build).update(what).finalize().as_bytes();
+            if masked {
+                also(b"pixel-mask");
+            }
+            // (here and not in `build`: `VICTORY_SHADOW_RAYS_LIT` changes these programs alone)
+            if victory_shader::emit::occludes_shadow_rays(container) {
+                also(b"shadow-rays-occluded");
+            }
             cached(cache, &build, container, translate)
         }
         None => translate(container),

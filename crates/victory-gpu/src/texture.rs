@@ -722,6 +722,22 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(u128);
 
+/// Whether `list` records an upload of `resource` from level `first`
+/// ([`upload_from`]).
+pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    list.used(upload_key(resource, first) | RECORDED)
+}
+
+/// The key [`upload_from`] asks `HostList::first_use` with.
+fn upload_key(resource: This, first: u32) -> usize {
+    1 << 63 | (resource as usize) << 4 | first as usize & 15
+}
+
+/// Set in that key once the list records the upload (one that is asked for
+/// is left out if the host texture has the staging buffer's contents).
+const RECORDED: usize = 1 << 62;
+
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
@@ -730,7 +746,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too. Asked before the global lock below,
     // which every view of every draw took on all translating threads.
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    let key = upload_key(resource, first);
+    // A bake's own source (`draw.rs` `bring_bake_sources`), whose host copy
+    // is not what memory holds: recorded whatever was asked before.
+    let forced = BAKING.get() && PICKING.get().is_none();
+    if !list.first_use(key) && !forced {
         return;
     }
     let host_written = HOST_WRITTEN
@@ -743,7 +763,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if host_written {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    if !list.first_use(resource as usize) && staged_from(resource) <= first && !forced {
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
@@ -761,6 +781,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.once.store(false, Relaxed);
     }
     staging.used.store(crate::host::moment(), Relaxed);
+    // Read anew at submission, and uploaded by this list: the check alone
+    // would bring the change a list late, after the bake.
+    if forced {
+        staging.forget();
+        staging.dirty.store(true, Relaxed);
+    }
     // Levels on demand: a view of the texture now starts at another
     // level, or another texture now starts inside its span, with no byte
     // of its memory changed. The levels are judged anew: detiled again at
@@ -802,6 +828,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
+        list.first_use(key | RECORDED);
         record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
         return;
@@ -825,6 +852,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
+    list.first_use(key | RECORDED);
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`

@@ -222,7 +222,8 @@ pub fn builder_bounds() -> bool {
 ///
 /// For runs without the structure builder, or while its structures are
 /// wrong: the title's local-light shadow rays then hit nothing (lit, as
-/// with no occluder, in place of black or speckled faces), its reflection
+/// with no occluder, in place of black or speckled faces; but those of
+/// `CS_RaytraceShadows*` are occluded, `intersect::occlusion_program`), its reflection
 /// and probe rays reach the sky, and the trace programs cost next to
 /// nothing on the card. The sun's near shadows are the title's cascades
 /// and stay. shortcut: no lamp casts a shadow; drop it once the structures
@@ -233,6 +234,16 @@ pub fn builder_bounds() -> bool {
 pub fn rt_miss() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_MISS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `container`'s rays are shadow rays, answered as occluded while
+/// every other ray is a miss ([`rt_miss`]): `intersect::occlusion_program`.
+/// `VICTORY_SHADOW_RAYS_LIT=1`: they miss too, as before. Part of the
+/// translation: the shader cache keys those programs on it.
+pub fn occludes_shadow_rays(container: &[u8]) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| rt_miss() && std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_none_or(|v| v != "1"))
+        && lower::intersect::occlusion_program(container)
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -494,6 +505,8 @@ pub fn with_wide_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (whether its rays are shadow rays: occluded while every ray is a miss)
+    lower::intersect::OCCLUSION.set(occludes_shadow_rays(container));
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

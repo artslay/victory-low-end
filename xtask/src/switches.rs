@@ -55,7 +55,8 @@ pub const THROUGH_CALLS: &[(&str, &str, &str)] = &[
 
 /// Switches the translator reads that do not change what it emits, with the
 /// reason. Keep it short: a switch belongs here only if it really changes
-/// nothing a cached translation holds.
+/// nothing a cached translation holds, or if the cache file keys the programs
+/// it changes outside [`KEY_FN`].
 pub const DIAGNOSTICS: &[(&str, &str)] = &[
     (
         "VICTORY_WAVE_WHY",
@@ -76,6 +77,10 @@ pub const DIAGNOSTICS: &[(&str, &str)] = &[
     (
         "VICTORY_D3D12_DEBUG",
         "emit::host: turns on the D3D12 debug layer for the offline tools' device",
+    ),
+    (
+        "VICTORY_SHADOW_RAYS_LIT",
+        "changes the shadow programs alone: shader_cache.rs, host_shader_as, adds it to their keys (occludes_shadow_rays)",
     ),
     (
         "VICTORY_DXIL",

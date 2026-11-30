@@ -2186,6 +2186,28 @@ impl HostHeap {
             && self.kept_in(index).is_some_and(|r| Some(r.as_raw()) != neutral().map(Interface::as_raw))
     }
 
+    /// Whether host slot `index` is made from the record at `handle` and
+    /// shows `texture` (not a host copy since replaced).
+    pub(crate) fn texture_slot_shows(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
+        use windows::core::Interface;
+        self.texture_slot_made_from(index, handle)
+            && self.kept_in(index).is_some_and(|r| r.as_raw() == texture.as_raw())
+    }
+
+    /// Makes host slot `index` from the record at `handle` now, also if it
+    /// is noted as made from it ([`HostHeap::mirror`] then leaves it) and
+    /// shows a stand-in or a host copy since replaced.
+    pub(crate) fn texture_slot_remake(&self, index: u32, handle: u64) {
+        let key = record_key(handle);
+        if index < self.count && key != 0 {
+            let _made = self.made.lock(index);
+            if self.made.get(index) == Some(key) {
+                self.unmake(index);
+            }
+        }
+        let _ = self.mirror(index, handle, true);
+    }
+
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
     /// placed textures whose first level with memory changed since the
     /// last call ([`levels_changed`]), each from the view it was made

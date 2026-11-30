@@ -15,7 +15,7 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::TEST_MEMORY;
+use super::lower::intersect::{OCCLUSION, TEST_MEMORY};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -669,6 +669,31 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
     }
+}
+
+/// Shadow-ray programs are told by name: the shadow programs, not the other
+/// tracers (reflections, probes, the collision rays).
+#[test]
+fn shadow_ray_programs_are_told_by_name() {
+    use super::lower::intersect::occlusion_program;
+    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
+    assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+}
+
+/// A shadow program's node test lowers and validates, and reads no title
+/// memory.
+#[test]
+fn an_occluded_node_test_lowers_and_reads_nothing() {
+    OCCLUSION.set(true);
+    for wide in [true, false] {
+        let (shader, _) = build(wide, WHOLE).expect("lowers");
+        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(!shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+    OCCLUSION.set(false);
 }
 
 #[test]

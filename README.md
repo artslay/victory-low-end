@@ -38,6 +38,9 @@ screen), but the controls still answer at the rendered rate. **It is playable-is
   reverberates with less CPU. Built and unit-tested; not yet judged by ear in the game.
 - A table that grew by about 800 MB in 17 minutes in the world (views that differed only in unused bytes) should no
   longer grow like that. Not yet measured in a long session.
+- Audio: Opus commands run on a thread of their own, off the mixer's.
+- The textures a decoration bake (skin, tattoos) picks are brought up to date ahead of it, and ray-traced shadows
+  without structures count as occluded. Not compared side by side.
 - A frame-rate counter that counts generated frames (`VICTORY_FPS=1`, F3 hides it).
 - `scripts\play-low-end.cmd`: every setting of the measured run in one file.
 
@@ -66,6 +69,7 @@ The log is `target\release\run.err.log`. Back up your saves first.
   game closes). With the second one a page fault was logged, at an address our log could not match to any memory it tracks.
   The cause is not known. `scripts\play-low-end.cmd` now uses `VICTORY_BURY_LAG=64` (the code's default; the measured
   runs used 4) as a precaution, not a proven fix. Save often, and keep `run.err.log` if it happens to you.
+- **Freezes of 2 to 11 seconds**, seen in three sessions, nearly all in the first 20 minutes. The cause is not known.
 - Trees and small objects pop in: 8 GB fills up and textures queue for seconds.
 - Memory use grows: about 22 GB of RAM in the measured sessions. 16 GB PCs are untested.
 - Ray tracing is off; indirect light is an estimate.

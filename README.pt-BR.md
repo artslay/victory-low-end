@@ -38,6 +38,9 @@ São cerca de 9 quadros renderizados por segundo no meio. A geração de quadros
   calcula o reverb com menos CPU. Compilado e com testes de unidade; ainda não julgado de ouvido no jogo.
 - Uma tabela que crescia cerca de 800 MB em 17 minutos no mundo (visões que só diferiam em bytes sem uso) não deve mais
   crescer assim. Ainda não medido numa sessão longa.
+- Áudio: os comandos do Opus vão para uma thread própria, fora da do mixer.
+- As texturas que o assado de decorações (pele, tatuagens) escolhe são atualizadas antes dele, e as sombras por raio
+  sem estrutura contam como ocluídas. Não comparado lado a lado.
 - Contador de fps que conta os quadros gerados (`VICTORY_FPS=1`, F3 esconde).
 - `scripts\play-low-end.cmd`: todos os ajustes da rodada medida num arquivo só.
 
@@ -66,6 +69,7 @@ O log fica em `target\release\run.err.log`. Faça cópia dos seus saves antes.
   o jogo fecha). Na segunda, o log registrou uma falha de página, num endereço que ele não associou a nenhuma memória que rastreia.
   A causa não é conhecida. O `scripts\play-low-end.cmd` passou a usar `VICTORY_BURY_LAG=64` (o padrão do código; as
   rodadas medidas usaram 4) por precaução, não como correção comprovada. Salve com frequência e guarde o `run.err.log` se acontecer.
+- **Congelamentos de 2 a 11 segundos**, vistos em três sessões, quase todos nos primeiros 20 minutos. A causa não é conhecida.
 - Árvores e objetos pequenos aparecem de repente: os 8 GB enchem e as texturas esperam segundos na fila.
 - O uso de memória cresce: cerca de 22 GB de RAM nas sessões medidas. PCs de 16 GB não foram testados.
 - Ray tracing desligado; a luz indireta é uma estimativa.

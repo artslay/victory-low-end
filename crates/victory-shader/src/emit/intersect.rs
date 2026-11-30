@@ -39,6 +39,40 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Whether the program being translated traces shadow rays
+    /// ([`occlusion_program`]) while every ray is a miss
+    /// ([`crate::emit::occludes_shadow_rays`]); set by
+    /// [`crate::emit::translate`] for each container.
+    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a program's rays are shadow rays: `CS_RaytraceShadows_*` (the
+/// `_Mixed` variant, `0873f80dd84a3c5c`, among them). Such a program marks a
+/// ray occluded only when its walk ends on a triangle (it writes the ray's
+/// entry, with bit 15 set, on a hit and leaves it as it was otherwise), so
+/// with [`crate::emit::rt_miss`] every ray it traces counts as unshadowed.
+/// It traces one ray in a block of pixels at a jittered place, and in shade
+/// each of them came out lit: after the title's filter, a regular grid of
+/// white dots on walls, skin and clothes in the shade (trustno1 8e53c2c51).
+/// `VICTORY_SHADOW_RAYS_LIT=1`: as before, its rays miss too.
+pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// The pointer a box of a shadow program gives as its one child while the
+/// structures are not built ([`OCCLUSION`]): a triangle (kind 0) one node
+/// past the structure's start, so in memory the structure holds (the
+/// program reads the triangle's flags itself) and not 0, which the title's
+/// walk takes for "no hit".
+const OCCLUDER: u32 = 8;
+
+/// Where along the ray the stand-in triangle is hit: just short of the ray's
+/// end, so past its start (which the walk takes as the least distance), and
+/// never at infinity.
+const OCCLUDER_AT: f32 = 0.996;
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -123,6 +157,36 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        if OCCLUSION.get() {
+            // Shadow rays: occluded, as the title's own structures would
+            // have them in shade. A box enters one child, a triangle that
+            // every triangle test hits just short of the ray's end;
+            // instances and procedural nodes are missed. Nothing is read.
+            let c = self.cur;
+            let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+            let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+            let extent = self.as_float(x[1 + usize::from(wide)]);
+            let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+            let t = self.s.m.bin(c, Bin::Mul, extent, at);
+            let far = self.s.m.f32(1e38f32.to_bits());
+            let near = self.s.m.cmp(c, pred::OLT, t, far);
+            let t = self.s.m.select(c, near, t, far);
+            let t = self.as_int(t);
+            let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+            let none = self.s.m.i32(bvh::NONE);
+            let boxes = [self.s.m.i32(OCCLUDER), none, none, none];
+            let triangle = [t, hit[0], hit[1], hit[2]];
+            for k in 0..4 {
+                let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         if crate::emit::rt_miss() {
             // A box node: no child; any other kind: the triangle miss.
             let head = self.cur;
