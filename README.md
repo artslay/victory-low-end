@@ -15,7 +15,8 @@ connected with, or endorsed by, the game's developer or publisher.
 One PC: i7-4790 (4C/8T, 2014), RX 7600 8 GB, 32 GB of RAM, Windows 10 22H2. Open world, 1280x720
 upscaled to 1920x1080. Milliseconds of a **rendered** frame, by how many draws the frame has (a
 robust fit over the log's 5-second lines). Each column is a single run on a changing route, so
-treat differences of a few ms as noise.
+treat differences of a few ms as noise. The "after" runs did not all have the same in-game
+settings (shadows, reflections and population were reset in part of them), so this is a rough picture, not a proof.
 
 | Draws in the frame | Before | After, two runs |
 |---|---|---|
@@ -57,6 +58,10 @@ The log is `target\release\run.err.log`. Back up your saves first.
 
 ## Known problems
 
+- **The card can stop responding.** Seen twice in roughly two hours of play on the RX 7600 (Windows resets the driver and the
+  game closes). With the second one a page fault was logged: the card read memory that nothing of the layer still owned.
+  The cause is not known. `scripts\play-low-end.cmd` now uses `VICTORY_BURY_LAG=64` (the code's default; the measured
+  runs used 4) as a precaution, not a proven fix. Save often, and keep `run.err.log` if it happens to you.
 - Trees and small objects pop in: 8 GB fills up and textures queue for seconds.
 - Memory use grows: about 22 GB of RAM in the measured sessions. 16 GB PCs are untested.
 - Ray tracing is off; indirect light is an estimate.

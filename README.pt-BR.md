@@ -15,7 +15,8 @@ Nada aqui tem ligação com o desenvolvedor ou a editora do jogo, nem é aprovad
 Um PC: i7-4790 (4C/8T, 2014), RX 7600 8 GB, 32 GB de RAM, Windows 10 22H2. Mundo aberto, 1280x720
 ampliado para 1920x1080. Milissegundos de um quadro **renderizado**, pelo número de draws do quadro
 (ajuste robusto sobre as linhas de 5 segundos do log). Cada coluna é uma rodada só, num trajeto que
-muda: trate diferenças de poucos ms como ruído.
+muda: trate diferenças de poucos ms como ruído. As rodadas "depois" não tinham todas os mesmos ajustes no jogo
+(sombras, reflexos e população voltaram ao padrão em parte delas): é um retrato aproximado, não uma prova.
 
 | Draws no quadro | Antes | Depois, duas rodadas |
 |---|---|---|
@@ -57,6 +58,10 @@ O log fica em `target\release\run.err.log`. Faça cópia dos seus saves antes.
 
 ## Problemas conhecidos
 
+- **A placa pode parar de responder.** Visto duas vezes em cerca de duas horas de jogo na RX 7600 (o Windows reinicia o driver e
+  o jogo fecha). Na segunda, o log registrou uma falha de página: a placa leu memória que nada da camada ainda possuía.
+  A causa não é conhecida. O `scripts\play-low-end.cmd` passou a usar `VICTORY_BURY_LAG=64` (o padrão do código; as
+  rodadas medidas usaram 4) por precaução, não como correção comprovada. Salve com frequência e guarde o `run.err.log` se acontecer.
 - Árvores e objetos pequenos aparecem de repente: os 8 GB enchem e as texturas esperam segundos na fila.
 - O uso de memória cresce: cerca de 22 GB de RAM nas sessões medidas. PCs de 16 GB não foram testados.
 - Ray tracing desligado; a luz indireta é uma estimativa.
