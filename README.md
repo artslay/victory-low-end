@@ -59,7 +59,7 @@ The log is `target\release\run.err.log`. Back up your saves first.
 ## Known problems
 
 - **The card can stop responding.** Seen twice in roughly two hours of play on the RX 7600 (Windows resets the driver and the
-  game closes). With the second one a page fault was logged: the card read memory that nothing of the layer still owned.
+  game closes). With the second one a page fault was logged, at an address our log could not match to any memory it tracks.
   The cause is not known. `scripts\play-low-end.cmd` now uses `VICTORY_BURY_LAG=64` (the code's default; the measured
   runs used 4) as a precaution, not a proven fix. Save often, and keep `run.err.log` if it happens to you.
 - Trees and small objects pop in: 8 GB fills up and textures queue for seconds.

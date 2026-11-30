@@ -59,7 +59,7 @@ O log fica em `target\release\run.err.log`. Faça cópia dos seus saves antes.
 ## Problemas conhecidos
 
 - **A placa pode parar de responder.** Visto duas vezes em cerca de duas horas de jogo na RX 7600 (o Windows reinicia o driver e
-  o jogo fecha). Na segunda, o log registrou uma falha de página: a placa leu memória que nada da camada ainda possuía.
+  o jogo fecha). Na segunda, o log registrou uma falha de página, num endereço que ele não associou a nenhuma memória que rastreia.
   A causa não é conhecida. O `scripts\play-low-end.cmd` passou a usar `VICTORY_BURY_LAG=64` (o padrão do código; as
   rodadas medidas usaram 4) por precaução, não como correção comprovada. Salve com frequência e guarde o `run.err.log` se acontecer.
 - Árvores e objetos pequenos aparecem de repente: os 8 GB enchem e as texturas esperam segundos na fila.
