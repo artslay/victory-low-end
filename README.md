@@ -63,6 +63,14 @@ Put these in `target\release` before the first run; none is in this repository:
 
 The log is `target\release\run.err.log`. Back up your saves first.
 
+### Mouse, keyboard and controller
+
+- **Mouse and keyboard:** copy `scripts\bindings.example.txt` to `scripts\bindings.ini` (keys and sensitivity can be
+  changed in it). `play-low-end.cmd` then uses it by itself; without the file only the keyboard works. The mouse is held
+  in the game's window: Alt+Tab frees it.
+- **Controller:** through XInput (Xbox ones). A PlayStation one needs a program that shows it as an Xbox one, such as
+  DS4Windows (not tested here).
+
 ## Known problems
 
 - **The card can stop responding.** Seen twice in roughly two hours of play on the RX 7600 (Windows resets the driver and the

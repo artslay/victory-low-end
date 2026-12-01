@@ -63,6 +63,14 @@ Antes da primeira vez, coloque em `target\release`; nada disso está neste repos
 
 O log fica em `target\release\run.err.log`. Faça cópia dos seus saves antes.
 
+### Mouse, teclado e controle
+
+- **Mouse e teclado:** copie `scripts\bindings.example.txt` para `scripts\bindings.ini` (dá para trocar as teclas e a
+  sensibilidade nele). O `play-low-end.cmd` passa a usar sozinho; sem o arquivo, só o teclado funciona. O mouse fica
+  preso na janela do jogo: Alt+Tab solta.
+- **Controle:** por XInput (os de Xbox). Um de PlayStation precisa de um programa que o mostre como um de Xbox, como o
+  DS4Windows (não testado aqui).
+
 ## Problemas conhecidos
 
 - **A placa pode parar de responder.** Visto duas vezes em cerca de duas horas de jogo na RX 7600 (o Windows reinicia o driver e

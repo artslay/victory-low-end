@@ -285,4 +285,11 @@ mod tests {
         assert!(b.buttons.contains(&(b'F', Y)));
         assert!(parse("RT=NotAKey").is_err());
     }
+
+    #[test]
+    fn the_example_profile_parses() {
+        let b = parse(include_str!("../../../../scripts/bindings.example.txt")).unwrap();
+        assert_eq!(b.buttons.len(), 16);
+        assert!(b.axes.iter().all(|keys| keys.len() == 1));
+    }
 }

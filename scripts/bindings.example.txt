@@ -1,0 +1,25 @@
+# Mouse and keyboard: copy this file to bindings.ini beside it; scripts\play-low-end.cmd then uses it.
+# Several keys for one button are separated by commas. Mouse1 = left, Mouse2 = right, Mouse3 = middle.
+# A-Z, 0-9, the names below, or a Windows virtual key code such as 0xA2.
+# Sensitivity: how far the stick goes for a pixel of mouse movement.
+Sensitivity = 0.135
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+RT = Mouse1
+LT = Mouse2
+A = Shift, Enter
+B = R, Backspace
+X = Space
+Y = F
+LB = Tab
+RB = Q
+LS = Ctrl
+RS = Mouse3
+Menu = Esc
+View = V
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = Right

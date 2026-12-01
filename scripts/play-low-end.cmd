@@ -13,6 +13,8 @@ if not exist "%~1" (
 set "GAME=%~f1"
 set "VICTORY_GAME_DIR=%~dp1."
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\victory\cache"
+rem Mouse and keyboard, if there is a bindings.ini here (see bindings.example.txt).
+if exist "%~dp0bindings.ini" set "VICTORY_MNK_BINDINGS=%~dp0bindings.ini"
 cd /d "%~dp0..\target\release" || exit /b 1
 set "VICTORY_LOG=info"
 rem A window that fits a 1080p monitor; the picture is 1920x1080.

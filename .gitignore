@@ -76,3 +76,4 @@
 *.swp
 Thumbs.db
 .DS_Store
+/scripts/bindings.ini
