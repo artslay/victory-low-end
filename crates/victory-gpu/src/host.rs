@@ -1596,7 +1596,7 @@ type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 pub(crate) struct Held {
     _deferred: Deferred,
     _states: States,
-    _twins: std::collections::HashMap<usize, TwinUse>,
+    _twins: ByCopy<TwinUse>,
     _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
 }
 

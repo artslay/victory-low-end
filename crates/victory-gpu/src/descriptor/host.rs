@@ -2305,7 +2305,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some(kept) = make(&view, self.at(slot), self.sampler) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -2518,7 +2518,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            let made = make(&view, self.at(f.index));
+            let made = make(&view, self.at(f.index), self.sampler);
             if made.is_none() {
                 SWEPT[3].fetch_add(1, Relaxed);
                 holding_lost(f.heap, f.index, f.key, "the host could not make its view at the swap");
@@ -2698,7 +2698,7 @@ impl HostHeap {
                 due.push(index);
                 continue;
             }
-            let made = view.as_ref().and_then(|view| make(view, self.at(index)));
+            let made = view.as_ref().and_then(|view| make(view, self.at(index), self.sampler));
             if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "swept");
@@ -3037,9 +3037,16 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
-        // (As `unmake`.)
-        let stand_in = if kept.is_none() { neutral_for(view, self.at(index)) } else { None };
+        let kept = make_twinned(view, self.at(index), self.twin(index), self.sampler);
+        // (As `unmake`.) A sampler slot left unmade gets the null sampler.
+        let stand_in = if kept.is_some() {
+            None
+        } else if self.sampler {
+            null_sampler(self.at(index));
+            None
+        } else {
+            neutral_for(view, self.at(index))
+        };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.keep(index, kept.flatten().or(stand_in));
@@ -3073,7 +3080,7 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), false)?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3573,7 +3580,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned(&view, self.at(index), self.twin(index), self.sampler)
             };
             // (As `unmake`.)
             let stand_in = if kept.is_none() && !self.sampler { neutral_for(&view, self.at(index)) } else { None };
@@ -4467,18 +4474,34 @@ fn constant_bytes(size: u32) -> u32 {
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
-fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) -> Option<Kept> {
+    make_twinned(view, at, None, sampler)
 }
+
+/// Records of the other kind of heap that [`make_twinned`] did not make.
+pub(crate) static KIND_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
-/// have none).
+/// have none). `sampler`: whether `at` is a slot of a sampler heap.
 fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sampler: bool,
 ) -> Option<Kept> {
+    // A record of the other kind of heap (a sampler in a view heap, a view
+    // in a sampler heap) is not made. The AMD driver (RX 6600, amdxc64)
+    // keeps a CPU view slot as pointers to the descriptor; a sampler written
+    // there by value overwrites them, and the next copy from the slot reads
+    // an address that is not one (amdxc64.dll+0x17cc7d6, session 14008 of
+    // 2026-11-28: the staging slots of five threads held the same 16 bytes
+    // of sampler where the pointers were, in its dump).
+    if matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) != sampler {
+        KIND_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        once!(sampler, ?view, "a record of the other kind of heap: not made");
+        return None;
+    }
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4661,7 +4684,7 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make(&view, at, false);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5826,7 +5849,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let memory = vec![0u8; 2 << 20];
         let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
         for size in [969_472u32, 896_256] {
-            assert!(make(&View::Constant(at, size), heap.cpu(0)).is_some());
+            assert!(make(&View::Constant(at, size), heap.cpu(0), false).is_some());
             assert!(alive(), "a view of {size} bytes");
         }
         // SAFETY: a live upload buffer.
@@ -6020,7 +6043,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             View::Placed(false, resource, desc)
         };
         let width = |v: &View| {
-            let made = make(v, at).expect("a view").expect("a buffer");
+            let made = make(v, at, false).expect("a view").expect("a buffer");
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
