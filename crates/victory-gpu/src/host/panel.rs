@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F4};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -67,12 +67,12 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
+/// `key` was pressed since the last call (`was`: whether it was down then),
+/// with one of our windows in front.
+fn pressed(key: u16, was: &AtomicBool) -> bool {
     // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
+    let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+    if was.swap(down, Ordering::Relaxed) || !down {
         return false;
     }
     let mut process = 0;
@@ -349,8 +349,12 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
+        static DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+        if pressed(VK_F3, &DOWN[0]) {
             shown().fetch_xor(true, Ordering::Relaxed);
+        }
+        if pressed(VK_F4, &DOWN[1]) {
+            crate::framegen::pause_or_go_on();
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;

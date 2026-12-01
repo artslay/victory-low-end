@@ -415,21 +415,38 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
 /// host's scheduler took pity, and the loading that waits for it with it
 /// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
 /// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
-fn title_priority(asked: i32) -> i32 {
+///
+/// `most` caps the others but for the time critical ones (the sound): the
+/// title's workers wait by spinning, and on 8 logical processors 7 or 8 of
+/// them at "highest" left none for the threads they waited for, ours or the
+/// title's: freezes of 5 to 15 s (clean test of 30/11).
+fn title_priority(asked: i32, most: i32) -> i32 {
     const IDLE: i32 = -15;
+    const HIGHEST: i32 = 2;
     const LOWEST: i32 = -2;
     const BELOW_NORMAL: i32 = -1;
     match asked {
         IDLE..=LOWEST => BELOW_NORMAL,
+        other @ 0..=HIGHEST => other.min(most),
         other => other,
     }
+}
+
+/// The most a title thread gets, `VICTORY_TITLE_PRIORITY_MAX=<0..2>` (2, all
+/// it asks for, when not set).
+fn title_priority_max() -> i32 {
+    static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TITLE_PRIORITY_MAX").ok().and_then(|v| v.trim().parse::<i32>().ok());
+        asked.map_or(2, |v| v.clamp(0, 2))
+    })
 }
 
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = if as_set { priority } else { title_priority(priority, title_priority_max()) };
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -1262,8 +1279,9 @@ mod tests {
     /// it sets them.
     #[test]
     fn no_title_thread_waits_for_idle_processors() {
-        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
-        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        let given = |most| [-15, -2, -1, 0, 1, 2, 15].map(|asked| title_priority(asked, most));
+        assert_eq!(given(2), [-1, -1, -1, 0, 1, 2, 15]);
+        assert_eq!(given(0), [-1, -1, -1, 0, 0, 0, 15]);
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
             // SAFETY: plain calls on this thread.

@@ -9,7 +9,7 @@ nobody else has reproduced these yet.
 - **Scenes:**
   - *opening cutscene*: the 3D part of the opening, 40 to 75 s after the window opens; the mean of
     the frame lines the run log writes every 5 s;
-  - *prison walk*: Lucia's prologue; a script holds the movement and camera keys for three minutes
+  - *prison walk*: an indoor walk; a script holds the movement and camera keys for three minutes
     through `VICTORY_KEYS_FILE` (no focus, no mouse), the same route every run; the mean of the
     frame lines while the walk goes on, and the lowest of them.
 - *the boat*: the first open-world mission, from the save made at the counselor's office; a

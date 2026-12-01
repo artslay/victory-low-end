@@ -301,6 +301,21 @@ struct Providers {
 static API: OnceLock<Api> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Frame generation paused by hand ([`pause_or_go_on`]).
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// F4: pauses frame generation, or goes on with a new generator. Clean tests
+/// of 30/11 found the card's wait risen at once from 3 to 50-130 ms a frame, the
+/// proxy's interpolation thread spinning from that second on: with it paused
+/// the frame time tells whether it is the generation that is slow.
+pub(crate) fn pause_or_go_on() {
+    let paused = !PAUSED.fetch_xor(true, Ordering::Relaxed);
+    tracing::info!(paused, "frame generation paused or gone on with by F4");
+    if let Some(host) = crate::host::host() {
+        host.log_video_memory("as F4 was pressed");
+    }
+}
+
 /// Whether frame generation is actively doubling frames on the presenter right now.
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -820,8 +835,16 @@ impl Presentation {
         if ml_enabled() {
             camera::clear();
         }
-        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
+        let Some(input) = take_inputs()
+            .filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d))
+            .filter(|_| !PAUSED.load(Ordering::Relaxed))
+        else {
             self.disable(chain);
+            if PAUSED.load(Ordering::Relaxed) {
+                // Its memory goes back to the card; a new one when it goes on.
+                self.generator = None;
+                self.key = None;
+            }
             return false;
         };
         let pose = if ml_enabled() {

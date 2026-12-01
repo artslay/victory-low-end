@@ -117,12 +117,20 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// A place for `len` bytes at a multiple of `align`: the size and start
+    /// of the free range it lies in, and the place. In the smallest range
+    /// that has one (`tight`), else the lowest.
+    fn place(&self, len: u64, align: u64, tight: bool) -> Option<(u64, u64, u64)> {
+        let mut places = self.0.iter().filter_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            (at + len <= start + size).then_some((size, start, at))
+        });
+        if tight { places.min() } else { places.next() }
+    }
+
+    /// Takes that place.
+    fn take(&mut self, len: u64, align: u64, tight: bool) -> Option<u64> {
+        let (size, start, at) = self.place(len, align, tight)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -234,28 +242,33 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
+        // The block with the tightest hole ([`tightest`]), the fullest of
+        // those ([`fullest_first`]), else the first one with room.
+        let tight = tightest();
+        let mut best: Option<(u64, usize)> = None;
         let mut order: Vec<usize> = (0..self.blocks.len()).collect();
         if fullest_first() {
             order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
         }
         for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
+            if let Some(block) = self.blocks[i].as_ref()
                 && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
+                && let Some((size, ..)) = block.free.place(len, align, tight)
+                && best.is_none_or(|(least, _)| size < least)
             {
-                found = Some((i, start));
-                break;
+                best = Some((size, i));
+                if !tight || size == len {
+                    break;
+                }
             }
         }
+        let mut found = best.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align, tight)?)));
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align, tight)?)));
         }
         Some(found)
     }
@@ -263,7 +276,7 @@ impl<B: Clone> Pool<B> {
     /// Adds a block just made and cuts the piece from it.
     fn add_and_cut(&mut self, memory: B, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
         let i = self.add(memory, made);
-        Some((i, self.blocks[i].as_mut()?.free.take(len, align)?))
+        Some((i, self.blocks[i].as_mut()?.free.take(len, align, false)?))
     }
 
     /// Whether a block is to be made ahead: fewer are empty (or being made)
@@ -347,10 +360,21 @@ impl<B: Clone> Pool<B> {
 /// block is seldom empty and let go (s9: 324 MB of texture blocks free on a
 /// card at 7.0 of 7.1 GB); cut from the fullest, the sparse ones empty as
 /// their textures go and are let go ([`Pool::rested`]). Port of trustno1
-/// 5b6d24c7.
+/// 5b6d24c7. With [`tightest`] it only breaks ties.
 fn fullest_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
+}
+
+/// Whether a piece is cut from the tightest hole of all blocks
+/// (`VICTORY_POOL_TIGHT=0`: from the lowest range of the first block with
+/// room, as before). Cut from the lowest one, small pieces ate the long
+/// ranges (modelled, not measured), and a block was added every 2-3 minutes
+/// while textures held the same (run 20261130-202052: 346 to 683 MiB of
+/// texture blocks free in 19 minutes, on an 8 GB card past its budget).
+fn tightest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TIGHT").is_none_or(|v| v != "0"))
 }
 
 /// A mapped upload buffer's memory.
@@ -659,15 +683,21 @@ mod tests {
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
         let mut r = Ranges::new(1024);
-        assert_eq!(r.take(100, 64), Some(0));
-        assert_eq!(r.take(100, 64), Some(128));
-        assert_eq!(r.take(28, 4), Some(100));
-        assert_eq!(r.take(2000, 4), None);
+        assert_eq!(r.take(100, 64, false), Some(0));
+        assert_eq!(r.take(100, 64, false), Some(128));
+        assert_eq!(r.take(28, 4, false), Some(100));
+        assert_eq!(r.take(2000, 4, false), None);
         r.give(128, 100);
         r.give(0, 100);
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+        // A hole of the exact size above a long range.
+        let hole = || Ranges(BTreeMap::from([(0, 512), (600, 64)]));
+        assert_eq!(hole().take(64, 4, true), Some(600));
+        assert_eq!(hole().take(64, 4, false), Some(0));
+        // It holds the bytes, but not at that alignment.
+        assert_eq!(hole().take(64, 64, true), Some(0));
     }
 
     #[test]
@@ -743,6 +773,27 @@ mod tests {
         pool.give(kept, REST);
         pool.rested(2 * REST);
         assert_eq!(pool.blocks(), 1);
+    }
+
+    /// A hole of a piece's size in a sparse block goes before a long range
+    /// of the fullest one, which a larger piece still fits.
+    #[test]
+    fn pieces_are_cut_from_the_tightest_hole_of_all_blocks() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let make = || Some(0);
+        let take = |pool: &mut Pool<u32>, len, now| pool.take(len, 65536, now, make).unwrap().0;
+        let part = BLOCK / 32;
+        // The first block: 9 of 32 held, a hole of one between them and 22
+        // free above. The second, the fullest: 16 held and 16 free above.
+        let first: Vec<Piece> = (0..32).map(|_| take(&mut pool, part, 0)).collect();
+        let second: Vec<Piece> = (0..16).map(|_| take(&mut pool, part, 0)).collect();
+        assert_ne!(first[0].block, second[0].block);
+        for p in first.iter().skip(6).take(1).chain(first.iter().skip(10)) {
+            pool.give(*p, 0);
+        }
+        let p = take(&mut pool, part, REST);
+        assert_eq!((p.block, p.start), (first[6].block, first[6].start));
+        assert_eq!(take(&mut pool, 16 * part, REST).block, second[0].block);
     }
 
     #[test]

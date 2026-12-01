@@ -1908,7 +1908,7 @@ pub(crate) fn targets_presented(frame: u64) {
     if SECOND.swap(second, Relaxed) == second {
         return;
     }
-    let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else {
+    let Some([budget, used, _, shared]) = crate::host::host().and_then(|h| h.video_memory()) else {
         return;
     };
     let (most, fixed) = targets_most();
@@ -1924,16 +1924,18 @@ pub(crate) fn targets_presented(frame: u64) {
     let (_, by) = targets_rule(most, fixed, targets, TARGETS_PEAK.load(Relaxed), targets_known(), TARGETS_GROWN.load(Relaxed));
     let last_ms = SAID[0].load(Relaxed);
     let moved = SAID[1].load(Relaxed).abs_diff(kept) >= 256 << 20;
-    if last_ms != 0 && now_ms.saturating_sub(last_ms) < 60_000 && !(moved && now_ms.saturating_sub(last_ms) >= 5000) {
+    if last_ms != 0 && now_ms.saturating_sub(last_ms) < 10_000 && !(moved && now_ms.saturating_sub(last_ms) >= 5000) {
         return;
     }
     SAID[0].store(now_ms.max(1), Relaxed);
     SAID[1].store(kept, Relaxed);
     let mb = |b: u64| b >> 20;
+    let [clamps, spare, lists] = crate::host::clamp_memory();
     tracing::info!(
-        "the card's memory for textures: {} MB in use of a budget of {} MB (the system's count); kept for render targets not made yet {} MB ({:?}: targets hold {} MB now, {} MB at most; {} MB added after the budget was passed; VICTORY_CARD_ROOM_FOR_TARGETS_MB), {} MB for card copies of buffers, {} MB of texture blocks free; room for new textures: {}",
+        "the card's memory for textures: {} MB in use of a budget of {} MB (the system's count), {} MB of the PC's shared with it; kept for render targets not made yet {} MB ({:?}: targets hold {} MB now, {} MB at most; {} MB added after the budget was passed; VICTORY_CARD_ROOM_FOR_TARGETS_MB), {} MB for card copies of buffers, {} MB of texture blocks free; lists' clamp buffers: {clamps} alive, {spare} of them spare; {lists} host lists alive; room for new textures: {}",
         mb(used),
         mb(budget),
+        mb(shared),
         mb(kept),
         by,
         mb(targets),

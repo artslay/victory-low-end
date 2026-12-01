@@ -318,9 +318,52 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The residency priority `VICTORY_RESIDENCY_PRIORITY=1` (off otherwise, all
+/// of it normal) gives a resource: high for committed render targets, depth
+/// and unordered access in the card's own memory. Past its budget Windows
+/// pages the card's memory, and with every priority normal it pages what
+/// every frame reads and writes again. Port of VIctory-NVIDIA 7db15942b; off
+/// unless asked as a tester with 16 GB of RAM saw the device removed.
+fn residency_priority(flags: D3D12_RESOURCE_FLAGS, kind: D3D12_HEAP_TYPE) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    (kind == D3D12_HEAP_TYPE_DEFAULT && (flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
+}
+
+/// Gives new memory its priority ([`residency_priority`]). A hint only:
+/// failures are counted and change nothing.
+fn prioritise(device: &ID3D12Device, object: &impl Interface) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let Ok(resource) = object.cast::<ID3D12Resource>() else { return };
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a live resource; fails for reserved ones.
+    if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+        return;
+    }
+    // SAFETY: a live resource.
+    let flags = unsafe { resource.GetDesc() }.Flags;
+    let Some(priority) = residency_priority(flags, heap.Type) else { return };
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    // SAFETY: one live object and one priority.
+    let set = unsafe { device1.SetResidencyPriority(1, [Some(pageable)].as_ptr(), &priority) };
+    let n = COUNTS[usize::from(set.is_err())].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1000) {
+        let [given, refused] = [0, 1].map(|i| COUNTS[i].load(Ordering::Relaxed));
+        tracing::info!(given, refused, "high residency priority for what the card writes (VICTORY_RESIDENCY_PRIORITY=1)");
+    }
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     let kind = churn(object);
+    prioritise(device, object);
     if !wait_resident() {
         return Ok(());
     }
@@ -1211,6 +1254,45 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// High residency priority for what the card writes in its own memory.
+    #[test]
+    fn memory_the_card_writes_is_kept_first() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for flags in [D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, uav] {
+            assert_eq!(super::residency_priority(flags, D3D12_HEAP_TYPE_DEFAULT), Some(D3D12_RESIDENCY_PRIORITY_HIGH));
+        }
+        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT), None);
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM), None);
+    }
+
+    /// A list that is reset holds no clamp buffers: they are spare, for the
+    /// next list, each once.
+    #[test]
+    fn lists_give_their_clamp_buffers_back() {
+        use windows::core::Interface;
+        let Some(list) = super::host().and_then(|h| h.new_list().ok()) else {
+            return;
+        };
+        let mut held: Vec<usize> = (0..super::batches_a_buffer() + 1).map(|_| list.batch_place().unwrap().0.as_raw() as usize).collect();
+        held.dedup();
+        assert_eq!(held.len(), 2, "one past a buffer's batches takes another");
+        held.push(list.indirect_scratch(20).unwrap().as_raw() as usize);
+        let big = list.indirect_scratch(super::clamp_bytes() + 1).unwrap();
+        list.close();
+        list.reset();
+        if !super::clamp_pool() {
+            return;
+        }
+        assert!(list.batch_args.lock().unwrap().0.is_empty());
+        assert_eq!(list.indirect_scratch(20).unwrap(), big, "more arguments than the usual stay");
+        let spares: Vec<usize> = super::CLAMP_SPARES.lock().unwrap().iter().map(|b| b.as_raw() as usize).collect();
+        // (Other tests' lists may have taken some; the arguments the bigger
+        // ones replaced are freed, not spare.)
+        assert!([held[0], held[1]].iter().any(|h| spares.contains(h)));
+        assert!(held.iter().all(|h| spares.iter().filter(|s| *s == h).count() <= 1));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -1352,8 +1434,60 @@ mod tests {
 }
 
 /// The batches of clamped records in one scratch buffer
-/// ([`HostList::batch_place`]).
-const BATCHES: u32 = 8;
+/// ([`HostList::batch_place`]): with [`clamp_pool`] as many as stay under
+/// 64 KiB, from where on the driver takes 256 KiB of the card a buffer
+/// (measured on an RX 7600: 65,280 bytes take 64 KiB, 65,536 take 256).
+fn batches_a_buffer() -> u32 {
+    if clamp_pool() { 7 } else { 8 }
+}
+
+/// The bytes of a clamp buffer: of batches, and of most lists' arguments.
+fn clamp_bytes() -> u64 {
+    use crate::indirect::batch::{JOBS, SLOT};
+    u64::from(batches_a_buffer() * JOBS * SLOT)
+}
+
+/// Clamp buffers of lists that have run ([`HostList::give_clamp_buffers`]),
+/// in the common state, for the next list that clamps.
+static CLAMP_SPARES: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+/// The most of them kept: past what the lists in the air hold at once.
+const CLAMP_SPARES_MOST: usize = 1024;
+/// Clamp buffers alive, held by lists and spare.
+static CLAMP_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Clamp buffers alive and, of those, spare; host lists alive.
+pub(crate) fn clamp_memory() -> [u64; 3] {
+    let spare = CLAMP_SPARES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    [CLAMP_LIVE.load(Ordering::Relaxed), spare, ALIVE[0].load(Ordering::Relaxed)]
+}
+
+/// Whether lists share their clamps' card buffers, of [`clamp_bytes`]
+/// (`VICTORY_CLAMP_POOL=0`: of 64 KiB, and each list keeps those of its
+/// busiest recording for good: the lists made 8,400 card buffers in ten
+/// minutes and 12,600 in twenty, on a card of 8 GB that was 1 GB past its
+/// budget). Port of trustno1 e6bda107e, with the arguments.
+fn clamp_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_POOL").is_none_or(|v| v != "0"))
+}
+
+/// A clamp buffer: a spare one, or made.
+fn clamp_buffer(what: &'static str) -> Option<ID3D12Resource> {
+    let spare = CLAMP_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    if spare.is_some() {
+        return spare;
+    }
+    let made = host()?.uav_buffer(clamp_bytes())?;
+    name(&made, || what.to_owned());
+    CLAMP_LIVE.fetch_add(1, Ordering::Relaxed);
+    Some(made)
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.give_clamp_buffers();
+    }
+}
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
@@ -2488,7 +2622,7 @@ fn reset_given() {
 /// its bytes from before, one group per 64 KiB piece (cut at multiples of
 /// 64 KiB of title memory, as `Shadow::card_piece` cuts them): `differs`
 /// gets a dword per piece, odd where a byte differs. The offsets are widened
-/// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
+/// to 16 bytes; buffers are multiples of 64 KiB (or 65,280 bytes), and a piece flagged for a
 /// byte just outside the range costs a fetch that finds nothing.
 ///
 /// A piece's 64 threads walk it side by side, each every 64th 16 bytes, and
@@ -3624,14 +3758,13 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            return true;
         }
-    }
-    *ranges = out;
+        false
+    });
 }
 
 /// Whether anything is in the air.
@@ -7843,6 +7976,30 @@ impl HostList {
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
+    /// Every submission of the list has run (it is reset or dropped) and
+    /// its last recording left its clamps' buffers in the common state: the
+    /// next list that clamps takes them. The clamps zero or write what they
+    /// read of them.
+    fn give_clamp_buffers(&self) {
+        let mut given = {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            args.1 = 0;
+            std::mem::take(&mut args.0)
+        };
+        let args = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take_if(|a| a.1 == clamp_bytes());
+        given.extend(args.map(|a| a.0));
+        if given.is_empty() {
+            return;
+        }
+        let mut spares = CLAMP_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        let room = if clamp_pool() { CLAMP_SPARES_MOST.saturating_sub(spares.len()) } else { 0 };
+        let gone = given.split_off(room.min(given.len()));
+        spares.append(&mut given);
+        drop(spares);
+        // (Freed outside the lock.)
+        CLAMP_LIVE.fetch_sub(gone.len() as u64, Ordering::Relaxed);
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -7868,6 +8025,9 @@ impl HostList {
             if scratch_pool() {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
+        }
+        if clamp_pool() {
+            self.give_clamp_buffers();
         }
         // SAFETY: the list is not executing.
         let reset = unsafe {
@@ -8740,11 +8900,11 @@ impl HostList {
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
-    /// [`HostList::reset`].
+    /// clamped indirect arguments, reused across executions of the list (and
+    /// its resets, past [`clamp_bytes`]). Smaller buffers replaced mid-list
+    /// stay alive until [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
+        let needed = size.max(clamp_bytes());
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
@@ -8752,15 +8912,25 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
+        let mut alloc = needed;
+        let buffer = if needed == clamp_bytes() {
+            clamp_buffer("indirect arguments")?
+        } else {
+            alloc = prev
+                .saturating_mul(2)
+                .max(needed)
+                .next_multiple_of(64 << 10);
+            let made = host()?.uav_buffer(alloc)?;
+            name(&made, || format!("indirect arguments {alloc:#x}"));
+            made
+        };
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
-        if let Some((old_buf, _)) = old {
+        if let Some((old_buf, cap)) = old {
+            if cap == clamp_bytes() {
+                // It goes at the reset, not to the spares.
+                CLAMP_LIVE.fetch_sub(1, Ordering::Relaxed);
+            }
             // It ends the list common, as every scratch buffer does.
             self.indirect_common(&old_buf);
             self.keep(&old_buf);
@@ -8769,18 +8939,15 @@ impl HostList {
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
-    /// the list keeps from recording to recording, the batch's place in it
+    /// the list holds until it is reset, the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
+        let (buffer, i) = ((args.1 / batches_a_buffer()) as usize, args.1 % batches_a_buffer());
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
-            args.0.push(made);
+            args.0.push(clamp_buffer("indirect batches")?);
         }
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
@@ -8793,7 +8960,7 @@ impl HostList {
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let used = std::mem::take(&mut args.1).div_ceil(batches_a_buffer()) as usize;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))

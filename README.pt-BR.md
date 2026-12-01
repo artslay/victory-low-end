@@ -35,14 +35,26 @@ São cerca de 9 quadros renderizados por segundo no meio. A geração de quadros
 - O trabalho do upscaler escrito na própria sequência da lista, sem o título esperar por ele.
 - Upscaler e geração de quadros do FidelityFX de PC (você fornece as DLLs da AMD).
 - Áudio: o decodificador XMA passa na frente das outras threads (ficava sem a vez em 4C/8T ocupados), e decodifica e
-  calcula o reverb com menos CPU. Compilado e com testes de unidade; ainda não julgado de ouvido no jogo.
+  calcula o reverb com menos CPU. Julgado de ouvido em uma sessão: parou de picotar.
 - Uma tabela que crescia cerca de 800 MB em 17 minutos no mundo (visões que só diferiam em bytes sem uso) não deve mais
   crescer assim. Ainda não medido numa sessão longa.
 - Áudio: os comandos do Opus vão para uma thread própria, fora da do mixer.
 - As texturas que o assado de decorações (pele, tatuagens) escolhe são atualizadas antes dele, e as sombras por raio
   sem estrutura contam como ocluídas. Não comparado lado a lado.
+- Cerca de 1,5 GB a menos de memória da placa em uso. Na RX 7600, um buffer committed de exatamente 64 KiB ocupa 256 KiB
+  da placa, e havia milhares; agora são um pouco menores, e os das listas são reaproveitados (`VICTORY_CLAMP_POOL=0` e
+  `VICTORY_CARD_COPY_TRIM=0` desfazem). Antes, a placa passava do orçamento com 1 a 3 minutos de mundo e, depois de 8 a 14, a
+  espera por ela subia para 50 ms por quadro ou mais e o jogo caía para uns 3 a 8 quadros reais por segundo. Na única
+  sessão desde então, de 22 minutos: 6,8 GB no máximo de um orçamento de 7,25 GB (8,2 a 8,5 antes), sem essa espera, e
+  12,2 quadros reais por segundo em média (7,3 a 8,0 nas três sessões de antes). O trajeto não foi o mesmo e a segunda
+  metade foi mais leve: nos primeiros 8 minutos são 10,7 contra 8,3 a 9,9. Sessões mais longas não foram medidas.
+- As threads do título acima da prioridade normal, menos as time-critical, podem ficar na normal
+  (`VICTORY_TITLE_PRIORITY_MAX=0`, no script), para que sete ou oito delas girando não deixem sem vez o resto de um
+  processador de 8 threads.
+- F4 pausa e retoma a geração de quadros.
 - Contador de fps que conta os quadros gerados (`VICTORY_FPS=1`, F3 esconde).
-- `scripts\play-low-end.cmd`: todos os ajustes da rodada medida num arquivo só.
+- `scripts\play-low-end.cmd`: quase todos os ajustes das rodadas medidas num arquivo só (as mais novas tinham também
+  `VICTORY_TITLE_WINS=1`, experimental, e `VICTORY_STEPS_MORE=0`).
 
 Quase tudo pode ser desligado por uma variável `VICTORY_*` para comparar.
 
@@ -76,8 +88,9 @@ O log fica em `target\release\run.err.log`. Faça cópia dos seus saves antes.
 - **A placa pode parar de responder.** Visto duas vezes em cerca de duas horas de jogo na RX 7600 (o Windows reinicia o driver e
   o jogo fecha). Na segunda, o log registrou uma falha de página, num endereço que ele não associou a nenhuma memória que rastreia.
   A causa não é conhecida. O `scripts\play-low-end.cmd` passou a usar `VICTORY_BURY_LAG=64` (o padrão do código; as
-  rodadas medidas usaram 4) por precaução, não como correção comprovada. Salve com frequência e guarde o `run.err.log` se acontecer.
-- **Congelamentos de 2 a 11 segundos**, vistos em três sessões, quase todos nos primeiros 20 minutos. A causa não é conhecida.
+  rodadas da tabela usaram 4) por precaução, não como correção comprovada. Salve com frequência e guarde o `run.err.log` se acontecer.
+- **Congelamentos de 5 a 15 segundos**: na sessão registrada, vieram junto com as threads de prioridade mais alta do título
+  girando. Com `VICTORY_TITLE_PRIORITY_MAX=0` não houve nenhum em três sessões (17, 17 e 22 minutos).
 - Árvores e objetos pequenos aparecem de repente: os 8 GB enchem e as texturas esperam segundos na fila.
 - O uso de memória cresce: cerca de 22 GB de RAM nas sessões medidas. PCs de 16 GB não foram testados.
 - Ray tracing desligado; a luz indireta é uma estimativa.
@@ -116,12 +129,8 @@ editora do jogo, nem é aprovado por eles.
 
 ## Onde está (2026-11-27)
 
-**Jogável da abertura ao prólogo da Lucia na prisão** (a cela, o corredor, a sala comum, o
-escritório da conselheira) **e dali até a primeira missão em mundo aberto (o barco)**, com
-o jogador no controle, no perfil Series S.
-
-**Vídeo** (NVIDIA RTX 4060 Ti 8 GB, a caminhada na prisão com o fps na tela; gravado em
-26/11, antes dos ganhos abaixo): <https://youtu.be/HI7cEpJPhP4>
+**Jogável das primeiras cenas até o mundo aberto**, com o jogador no controle, no perfil
+Series S.
 
 ### Benchmark
 

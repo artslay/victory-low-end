@@ -142,7 +142,7 @@ struct Card {
     /// The copy itself, set when it joins [`CARDED`]: what it puts on
     /// [`TOUCHED`] when `touched` goes up.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
-    /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
+    /// The card buffer's bytes ([`card_bytes`]).
     size: u64,
 }
 
@@ -389,12 +389,24 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
-/// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
+/// The bytes of the card's buffer for a copy of `len` bytes, `size` rounded:
+/// from 64 KiB on the driver takes 256 KiB of the card (measured on an
+/// RX 7600: 65,280 bytes take 64 KiB, 65,536 take 256), and 3,319 of 3,520
+/// copies are of title buffers that fit below (1,040 and 4,096 bytes nearly
+/// all): 620 MB. `VICTORY_CARD_COPY_TRIM=0`: the rounded size.
+fn card_bytes(len: u64, size: u64) -> u64 {
+    const BELOW: u64 = (64 << 10) - 256;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPY_TRIM").is_none_or(|v| v != "0"));
+    if on && len <= BELOW { size.min(BELOW) } else { size }
+}
+
+/// A buffer of `bytes` bytes ([`card_bytes`]) in the card's memory for a title
+/// buffer's copy of `size` bytes, if the copy is to be there: [`cards`] is
+/// on, the size is within [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+fn card_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
+    let there = card_room_for(size, bytes);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -403,8 +415,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
-    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    let (buffer, _) = host.shared_buffer(bytes)?;
+    CARD_BYTES[0].fetch_add(bytes, Ordering::Relaxed);
     Some(buffer)
 }
 
@@ -423,7 +435,7 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
@@ -469,13 +481,13 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if CARD_BYTES[0].fetch_add(bytes, Ordering::Relaxed) + bytes > most {
+        CARD_BYTES[0].fetch_sub(bytes, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    let buffer = host.uav_buffer(bytes);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        CARD_BYTES[0].fetch_sub(bytes, Ordering::Relaxed);
     }
     buffer
 }
@@ -902,7 +914,18 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_bytes, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+
+    /// The card's buffer of a copy is under 64 KiB where the title buffer,
+    /// rounded to the 256 bytes views end on, fits.
+    #[test]
+    fn small_copies_stay_below_64_kib_on_the_card() {
+        if std::env::var_os("VICTORY_CARD_COPY_TRIM").is_some_and(|v| v == "0") {
+            return;
+        }
+        let of = |len: u64| card_bytes(len, len.next_multiple_of(1 << 16));
+        assert_eq!([1040, 65_280, 65_281, 65_536, 65_537].map(of), [65_280, 65_280, 65_536, 65_536, 131_072]);
+    }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -4557,7 +4580,7 @@ impl Shadow {
 
     /// The bytes of the copy the card's hashes cover: the title buffer's own,
     /// rounded up to the hash's 16-byte step. The card's buffer is the title
-    /// buffer rounded up to 64 KiB, of which a title buffer of 288 bytes can
+    /// buffer rounded up to 64 KiB (or 65,280 bytes), of which one of 288 bytes can
     /// give nothing back but those (after fxceless c36971b2).
     /// `VICTORY_CARD_HASH_LEN=0`: the whole buffer.
     pub(crate) fn card_hash_size(&self) -> u64 {
@@ -5522,15 +5545,16 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     entry.shadow.clone()
 }
 
-/// The copy of the title buffer at `start` (`len` bytes, `size` rounded),
+/// The copy of the title buffer at `start` (`len` bytes, `rounded`),
 /// in the card's memory when [`card_for`] gives room; not yet in
 /// [`CARDED`] nor in [`BUFFERS`].
-fn copy_made(start: u64, len: u64, size: u64) -> Option<Arc<Shadow>> {
-    let (buffer, data) = host()?.shared_buffer(size)?;
+fn copy_made(start: u64, len: u64, rounded: u64) -> Option<Arc<Shadow>> {
+    let (buffer, data) = host()?.shared_buffer(rounded)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
-    let (buffer, card) = match card_for(size) {
+    let size = card_bytes(len, rounded);
+    let (buffer, card) = match card_for(rounded, size) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::info!(
