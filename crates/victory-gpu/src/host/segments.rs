@@ -35,7 +35,7 @@ fn query(luid: LUID, kind: D3DKMT_QUERYSTATISTICS_TYPE, segment: u32) -> Option<
     let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: luid, ..Default::default() };
     q.Anonymous.QuerySegment = D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT { SegmentId: segment };
     // SAFETY: a plain query that fills `q`.
-    unsafe { D3DKMTQueryStatistics(&q) }.is_ok().then_some(q.QueryResult)
+    unsafe { D3DKMTQueryStatistics(&raw mut q) }.is_ok().then_some(q.QueryResult)
 }
 
 fn luid(adapter: &IDXGIAdapter3) -> Option<LUID> {

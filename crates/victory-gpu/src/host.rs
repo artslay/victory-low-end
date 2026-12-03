@@ -6946,7 +6946,7 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        if land_aside() && line().landed.len() <= bury_lag() as usize + 32 {
+        if land_aside() && line().landed.len() <= 32 {
             return;
         }
         let _landing = crate::timeline::span("landed lists reset and given back");
