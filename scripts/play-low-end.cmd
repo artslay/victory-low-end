@@ -66,7 +66,11 @@ set "VICTORY_TEXTURE_AWAY_MS=10000"
 set "VICTORY_LAND_SKIP=1"
 set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 set "VICTORY_KEEP_FREED=1"
-set "VICTORY_LATE_WAIT_LISTS=160"
+rem AMD cards: the driver keeps the command memory of lists in flight in a 2 GB aperture segment;
+rem with 160 lists in the air it stays at 77-88%, and with the back-off from 80% every send waits
+rem for the card (RX 6600: 6.3 fps). 96 lists and the back-off from 92%: 10.3-11.1 fps, peak 1.82-1.88 GB.
+set "VICTORY_LATE_WAIT_LISTS=96"
+set "VICTORY_SEGMENT_TIGHT=92"
 set "VICTORY_BURY_LAG=64"
 set "VICTORY_SNAPSHOT_POOL=32"
 set "VICTORY_SEND_BAR=0"
