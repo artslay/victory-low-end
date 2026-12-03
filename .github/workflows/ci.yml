@@ -25,6 +25,10 @@ jobs:
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Build diagnostic runtime
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Build native Rust launcher
+        run: cargo build --locked --release -p victory-launcher
       # The fork's own rules, read from the sources in seconds: the asset
       # policy, the shader cache's switches, English sources, documentation
       # links, crate manifests (xtask/src/*.rs).
