@@ -7,6 +7,8 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    // Win32 ABI declarations are intentionally explicit rather than wrapped in a UI framework.
+    #![allow(clippy::all)]
     use std::ffi::c_void;
     use std::fs::{self, File};
     use std::mem::{size_of, zeroed};

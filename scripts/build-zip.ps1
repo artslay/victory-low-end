@@ -149,7 +149,7 @@ try {
     Assert-MsvcEnvironment
 
     Write-Host 'Installing the Rust toolchain pinned by rust-toolchain.toml...' -ForegroundColor Yellow
-    Invoke-Checked 'rustup' @('toolchain', 'install')
+    Invoke-Checked 'rustup' @('toolchain', 'install', '1.98.1')
 
     Write-Host 'Building the diagnostics runtime...' -ForegroundColor Yellow
     Invoke-Checked 'cargo' @(
