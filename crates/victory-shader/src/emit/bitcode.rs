@@ -226,6 +226,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
+    redirect: HashMap<usize, usize>,
 }
 
 impl Module {
@@ -408,7 +410,51 @@ impl Module {
         }
     }
 
+    /// The block that holds what is aimed at `block` now (itself unless a meet closed it).
+    pub(crate) fn follow(&self, mut block: usize) -> usize {
+        for _ in 0..64 {
+            match self.redirect.get(&block) {
+                Some(&next) if next != block => block = next,
+                _ => break,
+            }
+        }
+        block
+    }
+
+    /// Instructions aimed at `from` after this belong in `to` (a meet closed `from`).
+    pub fn continues(&mut self, from: usize, to: usize) {
+        self.redirect.insert(from, to);
+    }
+
+    /// The terminator of the block that holds what is aimed at `block`, taken off it.
+    pub(crate) fn take_term(&mut self, block: usize) -> Option<Term> {
+        let block = self.follow(block);
+        self.blocks[block].term.take()
+    }
+
+    /// A join's value from a block a meet closed comes from its continuation: the closed
+    /// block branches into the meet, and the continuation holds the branch that leaves.
+    pub(crate) fn settle_meets(&mut self) {
+        if self.redirect.is_empty() {
+            return;
+        }
+        for b in 0..self.blocks.len() {
+            for n in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[n] as usize;
+                let Op::Phi(incoming) = &self.insts[p].op else {
+                    continue;
+                };
+                if incoming.iter().all(|&(_, from)| self.follow(from) == from) {
+                    continue;
+                }
+                let settled = incoming.iter().map(|&(v, from)| (v, self.follow(from))).collect();
+                self.insts[p].op = Op::Phi(settled);
+            }
+        }
+    }
+
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        let block = self.follow(block);
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
@@ -496,7 +542,10 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    /// A terminator aimed at a block a meet closed belongs in its
+    /// continuation, as instructions do ([`Module::continues`]).
     pub fn terminate(&mut self, block: usize, t: Term) {
+        let block = self.follow(block);
         self.blocks[block].term = Some(t);
     }
 
