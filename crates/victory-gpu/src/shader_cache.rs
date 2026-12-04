@@ -349,6 +349,9 @@ fn build() -> [u8; 32] {
         // Keep the translations made with this setting separate on disk.
         if victory_shader::emit::rt_miss() {
             bytes.extend_from_slice(b"VICTORY_RT_MISS=1");
+            if victory_shader::emit::shadow_rays_lit() {
+                bytes.extend_from_slice(b"VICTORY_SHADOW_RAYS_LIT=1");
+            }
         }
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
