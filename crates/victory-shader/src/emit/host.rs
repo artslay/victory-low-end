@@ -135,23 +135,73 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                 format!("VICTORY_D3D12_ADAPTER={requested} matched no hardware adapter"),
             ));
         }
-        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
-            for index in 0.. {
-                let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                    index,
-                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                ) else {
-                    break;
-                };
-                if adapter.GetDesc1().is_ok_and(|desc| !software(&desc))
-                    && let Ok(device) = create(Some(&adapter))
-                    && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
-                {
-                    return Ok(device);
+        // Enumerate in DXGI order first. On Windows this is the most
+        // compatible path for adapters whose drivers expose D3D12 but do
+        // not support IDXGIFactory6 GPU-preference enumeration reliably.
+// Prefer hardware explicitly and require SM 6.6; never silently create
+        // an unrelated default/WARP device after hardware creation failed.
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        let mut last_error = None;
+        for index in 0.. {
+            let adapter = match factory.EnumAdapters1(index) {
+                Ok(adapter) => adapter,
+                Err(_) => break,
+            };
+            let desc = match adapter.GetDesc1() {
+                Ok(desc) => desc,
+                Err(error) => {
+                    tracing::warn!(index, error = %error, "DXGI adapter description query failed");
+                    continue;
+                }
+            };
+            if software(&desc) {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&desc.Description);
+            tracing::info!(
+                index,
+                adapter = name.trim_end_matches('\0'),
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                device = format_args!("{:#06x}", desc.DeviceId),
+                dedicated_video_memory_mb = desc.DedicatedVideoMemory >> 20,
+                "DXGI hardware adapter candidate"
+            );
+            match create(Some(&adapter)) {
+                Ok(device) => match shader_model(&device) {
+                    Ok(sm) if sm.0 >= D3D_SHADER_MODEL_6_6.0 => {
+                        tracing::info!(
+                            index,
+                            adapter = name.trim_end_matches('\0'),
+                            shader_model = format_args!("{:#x}", sm.0),
+                            "selected D3D12 hardware adapter"
+                        );
+                        return Ok(device);
+                    }
+                    Ok(sm) => {
+                        tracing::warn!(
+                            index,
+                            adapter = name.trim_end_matches('\0'),
+                            shader_model = format_args!("{:#x}", sm.0),
+                            "D3D12 adapter does not support required shader model 6.6"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(index, adapter = name.trim_end_matches('\0'), error = %error, "D3D12 shader model query failed");
+                        last_error = Some(error);
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(index, adapter = name.trim_end_matches('\0'), error = %error, "D3D12CreateDevice failed for adapter");
+                    last_error = Some(error);
                 }
             }
         }
-        create(None)
+        return Err(last_error.unwrap_or_else(|| {
+            windows::core::Error::new(
+                DXGI_ERROR_NOT_FOUND,
+                "no hardware DXGI adapter could create a D3D12 device with Shader Model 6.6",
+            )
+        }));
     }
 }
 
