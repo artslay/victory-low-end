@@ -28,6 +28,8 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod clobber;
 #[cfg(windows)]
 mod copy_census;
 pub mod ram_census;
@@ -36,7 +38,7 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
-mod cores;
+pub mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -119,6 +121,8 @@ mod ab;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+pub mod titletime;
+#[cfg(windows)]
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
@@ -137,7 +141,8 @@ mod wc;
 pub use wc::title_memory_protection;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{on_failure, set_title_dir};
+pub use pipeline::{bvh_builder_enabled, skip_bvh_builder_rt_off};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
