@@ -563,6 +563,7 @@ mod app {
             .env("VICTORY_MEMORY_CARD_MB", "512")
             .env("VICTORY_COMPILER_GUARD", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
+            .env("VICTORY_OUTPUT", &display_mode)
             .env("VICTORY_WINDOW_MAX", &display_mode);
 
         match command.spawn() {
