@@ -345,6 +345,11 @@ fn build() -> [u8; 32] {
         };
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
+        // Ray-node lowering returns misses instead of reading BVH data when enabled.
+        // Keep the translations made with this setting separate on disk.
+        if victory_shader::emit::rt_miss() {
+            bytes.extend_from_slice(b"VICTORY_RT_MISS=1");
+        }
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a wave64 program:
