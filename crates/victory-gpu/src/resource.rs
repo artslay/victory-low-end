@@ -1119,7 +1119,15 @@ pub(crate) extern "system" fn create_heap(
     };
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => {
+            tracing::error!(
+                hr = format_args!("{:#010x}", hr as u32),
+                size_bytes = info.size,
+                alignment_bytes = info.alignment,
+                "title heap backing allocation failed"
+            );
+            return hr;
+        }
     };
     let heap = Box::new(Heap {
         object: Object::new(&HEAP_FUNCTIONS),
@@ -3294,6 +3302,7 @@ fn host_texture_as(
         crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
     );
     let mem = host.video_memory();
+    let [local_budget, local_used, shared_budget, shared_used] = mem.unwrap_or_default();
     if !reserved
         && fills(desc)
         && l0_overflow_enabled()
@@ -3403,7 +3412,17 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
-        tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        tracing::warn!(
+            error = %e,
+            desc = ?d,
+            reserved,
+            size_bytes = footprint(desc).map_or(0, |info| info.size),
+            local_budget_mb = local_budget >> 20,
+            local_usage_mb = local_used >> 20,
+            shared_budget_mb = shared_budget >> 20,
+            shared_usage_mb = shared_used >> 20,
+            "no host texture"
+        );
     }
     if !reserved
         && made.is_ok()
@@ -3681,7 +3700,17 @@ pub(crate) extern "system" fn create_committed(
     );
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => {
+            tracing::error!(
+                hr = format_args!("{:#010x}", hr as u32),
+                size_bytes = info.size,
+                alignment_bytes = info.alignment,
+                heap_kind = heap.kind,
+                dimension = desc.dimension,
+                "title committed-resource backing allocation failed"
+            );
+            return hr;
+        }
     };
     hand_out_resource(
         desc,
