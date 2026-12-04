@@ -37,6 +37,8 @@ pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
 /// The first scalar code past the machine's (0-127): see [`Reg`].
 pub const PARKED: u8 = 128;
+/// Maximum VGPR count expressible in [`Reg::V`] (8-bit VGPR encoding).
+pub const MAX_VGPRS: u16 = 256;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -131,6 +133,15 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    // A folded program's VGPR bases (`crate::fold`)
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -753,12 +764,6 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
-/// The blocks that end in an early-out ([`without_early_outs`] leaves those branches out; a
-/// form that keeps them takes them wave-wide).
-pub(crate) fn early_outs(p: &Program) -> Vec<usize> {
-    (0..p.blocks.len()).filter(|&b| early_out_continuation(p, b).is_some()).collect()
-}
-
 /// Whether block `b` only ends the program.
 fn ends_program(p: &Program, b: usize) -> bool {
     p.blocks[b].exit == Exit::End
@@ -814,53 +819,6 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
-    without_branches(p, &removable_branches(p, deep))
-}
-
-/// The pure skips [`without_skips`] leaves out (by block), the early-outs not among them.
-pub(crate) fn pure_skips(p: &Program, deep: bool) -> Vec<usize> {
-    removable_branches(p, deep).into_iter().filter(|r| !r.2).map(|r| r.0).collect()
-}
-
-/// As [`without_skips`], but of the pure skips ([`pure_skips`]) only those of the blocks in
-/// `skips`, and of the early-outs only those not in `kept` (a form that takes those by the
-/// wave, [`crate::structure::structure_wide`]). Each branch left out is one [`without_skips`]
-/// leaves out too, and its conditions are those of the branch alone in the program as it is:
-/// what a skip that stays sees is what it saw before. `None` if nothing changes.
-pub(crate) fn without_some_skips(
-    p: &Program,
-    deep: bool,
-    skips: &std::collections::HashSet<usize>,
-    kept: &std::collections::HashSet<usize>,
-) -> Option<Program> {
-    let chosen: Vec<(usize, usize, bool)> = removable_branches(p, deep)
-        .into_iter()
-        .filter(|&(b, _, out)| if out { !kept.contains(&b) } else { skips.contains(&b) })
-        .collect();
-    without_branches(p, &chosen)
-}
-
-/// `p` with the branches `chosen` (block, where its code goes on) left out.
-fn without_branches(p: &Program, chosen: &[(usize, usize, bool)]) -> Option<Program> {
-    if chosen.is_empty() {
-        return None;
-    }
-    let mut blocks = p.blocks.clone();
-    for &(b, next, _) in chosen {
-        blocks[b].insts.pop();
-        blocks[b].exit = Exit::Jump(next);
-    }
-    for block in &mut blocks {
-        block.phis.clear();
-    }
-    link(&mut blocks);
-    split_irreducible(&mut blocks).ok()?;
-    Some(rename(blocks, p.wave64, p.vgprs))
-}
-
-/// The branches [`without_skips`] leaves out: (block, where its code goes on, whether it is an
-/// early-out rather than a pure skip), each judged in `p` as it is.
-fn removable_branches(p: &Program, deep: bool) -> Vec<(usize, usize, bool)> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -914,6 +872,174 @@ fn removable_branches(p: &Program, deep: bool) -> Vec<(usize, usize, bool)> {
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };
+    // For `deep`, also track copies of EXEC through `s_*_saveexec_b64` (which saves the old
+    // EXEC into its destination SGPR) and dominating `s_cbranch_execz` guards so we can spot
+    // dead WQM live-mask skips (`s_and_saveexec_b64 _, entry_exec; s_cbranch_execz`) that the
+    // console compiler emits before stores in compute shaders with no helper lanes.
+    let (exec_copy, dom, execz_checked) = if deep {
+        let mut ec = copy.clone();
+        for block in &p.blocks {
+            for inst in &block.insts {
+                if inst.name().ends_with("_saveexec_b64")
+                    && let crate::gfx10::Fields::Sop {
+                        dst: Some(Operand::Scalar { code, .. }),
+                        ..
+                    } = &inst.fields
+                {
+                    if let (Some(w), Some(r)) = (inst.write(Reg::S(*code)), inst.read(Reg::S(EXEC))) {
+                        ec.insert(w, r);
+                    }
+                    if p.wave64
+                        && let (Some(w), Some(r)) =
+                            (inst.write(Reg::S(code + 1)), inst.read(Reg::S(EXEC + 1)))
+                    {
+                        ec.insert(w, r);
+                    }
+                }
+            }
+        }
+        copy_through_phis(p, &mut ec);
+        // Compute immediate dominators via Cooper-Harvey-Kennedy iterative dataflow.
+        let rpo = reverse_postorder(&p.blocks);
+        let mut rpo_idx = vec![usize::MAX; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            rpo_idx[b] = i;
+        }
+        let mut idom = vec![usize::MAX; n];
+        if !rpo.is_empty() {
+            idom[rpo[0]] = rpo[0];
+        }
+        let intersect = |mut a: usize, mut b: usize, idom: &[usize]| -> usize {
+            while a != b {
+                while rpo_idx[a] > rpo_idx[b] {
+                    a = idom[a];
+                }
+                while rpo_idx[b] > rpo_idx[a] {
+                    b = idom[b];
+                }
+            }
+            a
+        };
+        let mut dom_changed = true;
+        while dom_changed {
+            dom_changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new_idom = usize::MAX;
+                for &q in &p.blocks[b].preds {
+                    if idom[q] != usize::MAX {
+                        new_idom = if new_idom == usize::MAX {
+                            q
+                        } else {
+                            intersect(q, new_idom, &idom)
+                        };
+                    }
+                }
+                if new_idom != usize::MAX && idom[b] != new_idom {
+                    idom[b] = new_idom;
+                    dom_changed = true;
+                }
+            }
+        }
+        // Record `(not_taken_block, root_exec_lo, root_exec_hi)` for each `s_cbranch_execz`
+        // whose `not_taken` edge has `b` as its sole predecessor (so `not_taken` strictly
+        // dominates everything inside the non-empty branch).
+        let mut checked: Vec<(usize, Value, Option<Value>)> = Vec::new();
+        for block in &p.blocks {
+            let Exit::Branch { not_taken, .. } = block.exit else {
+                continue;
+            };
+            let Some(last) = block.insts.last().filter(|i| i.name() == "s_cbranch_execz") else {
+                continue;
+            };
+            if p.blocks[not_taken].preds.len() != 1 {
+                continue;
+            }
+            if let Some(lo) = last.read(Reg::S(EXEC)) {
+                let hi = p.wave64.then(|| last.read(Reg::S(EXEC + 1))).flatten();
+                checked.push((
+                    not_taken,
+                    follow(&ec, lo),
+                    hi.map(|h| follow(&ec, h)),
+                ));
+            }
+        }
+        (ec, idom, checked)
+    } else {
+        (std::collections::HashMap::new(), Vec::new(), Vec::new())
+    };
+    let entry_exec_lo = p.inputs.iter().find(|r| r.0 == Reg::S(EXEC)).map(|r| r.1);
+    let entry_exec_hi = p
+        .wave64
+        .then(|| p.inputs.iter().find(|r| r.0 == Reg::S(EXEC + 1)).map(|r| r.1))
+        .flatten();
+    let dominates = |a: usize, mut b: usize| -> bool {
+        if dom.is_empty() || dom[b] == usize::MAX {
+            return false;
+        }
+        while b != a {
+            let next = dom[b];
+            if next == b || next == usize::MAX {
+                return false;
+            }
+            b = next;
+        }
+        true
+    };
+    let dead_wqm_skip = |b: usize| -> bool {
+        if !deep {
+            return false;
+        }
+        let Some(entry_lo) = entry_exec_lo else {
+            return false;
+        };
+        let block = &p.blocks[b];
+        if block.insts.len() < 2 {
+            return false;
+        }
+        let Some(save) = block.insts[..block.insts.len() - 1]
+            .iter()
+            .rev()
+            .find(|i| i.write(Reg::S(EXEC)).is_some())
+        else {
+            return false;
+        };
+        if save.name() != "s_and_saveexec_b64" {
+            return false;
+        }
+        let crate::gfx10::Fields::Sop { src, .. } = &save.fields else {
+            return false;
+        };
+        let Some(&Operand::Scalar { code, .. }) = src.first() else {
+            return false;
+        };
+        let Some(mask_lo) = save.read(Reg::S(code)) else {
+            return false;
+        };
+        if follow(&exec_copy, mask_lo) != entry_lo {
+            return false;
+        }
+        if let Some(entry_hi) = entry_exec_hi {
+            let Some(mask_hi) = save.read(Reg::S(code + 1)) else {
+                return false;
+            };
+            if follow(&exec_copy, mask_hi) != entry_hi {
+                return false;
+            }
+        }
+        let Some(old_lo) = save.read(Reg::S(EXEC)).map(|v| follow(&exec_copy, v)) else {
+            return false;
+        };
+        let old_hi = p
+            .wave64
+            .then(|| save.read(Reg::S(EXEC + 1)).map(|v| follow(&exec_copy, v)))
+            .flatten();
+        if old_lo == entry_lo && old_hi == entry_exec_hi {
+            return true;
+        }
+        execz_checked
+            .iter()
+            .any(|&(nt, lo, hi)| lo == old_lo && hi == old_hi && dominates(nt, b))
+    };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -936,6 +1062,9 @@ fn removable_branches(p: &Program, deep: bool) -> Vec<(usize, usize, bool)> {
             if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]) {
                 return None;
             }
+        }
+        if dead_wqm_skip(b) {
+            return Some(inside);
         }
         // the join sees no scalar the region changed
         let join = &p.blocks[target];
@@ -964,21 +1093,31 @@ fn removable_branches(p: &Program, deep: bool) -> Vec<(usize, usize, bool)> {
         }
         Some(inside)
     };
-    let mut out = Vec::new();
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
     for b in 0..n {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
-        if let Some(next) = early_out_continuation(p, b) {
-            out.push((b, next, true));
-            continue;
-        }
-        let skip = p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz");
-        if skip && skipped(b, taken, not_taken).is_some() {
-            out.push((b, not_taken, false));
+        let next = early_out_continuation(p, b).or_else(|| {
+            let skip = p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz");
+            (skip && skipped(b, taken, not_taken).is_some()).then_some(not_taken)
+        });
+        if let Some(next) = next {
+            blocks[b].insts.pop();
+            blocks[b].exit = Exit::Jump(next);
+            any = true;
         }
     }
-    out
+    if !any {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
 }
 
 /// The value `v` is a copy of, followed to the end of `copy`'s chains.
@@ -1055,9 +1194,19 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 
 /// In [`Reg`] order, which is also index order.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    let (mut word, mut bits) = (0, set[0]);
+    std::iter::from_fn(move || loop {
+        if bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            return Some(reg_at(word * 64 + b));
+        }
+        word += 1;
+        if word >= set.len() {
+            return None;
+        }
+        bits = set[word];
+    })
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -1437,6 +1586,19 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .ok()
         .flatten()
         .map_or_else(Vec::new, |e| e.0)
+}
+
+/// The registers a decoded machine instruction reads and writes, one per
+/// dword (`None`: the IR drops it, or cannot express it).
+pub(crate) fn machine_effects(
+    inst: &Instruction,
+    wave64: bool,
+    vgprs: u16,
+) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs)
+        .ok()
+        .flatten()
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
@@ -1870,33 +2032,6 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
-    }
-
-    #[test]
-    fn some_skips_are_left_out_and_the_others_stay() {
-        // two skips one after the other, each over a vector move
-        let two = skip(
-            &[0x7E02_0206], // v_mov_b32 v1, s6
-            &[
-                0x7D88_0000,  // v_cmp_gt_u32 vcc, s0, v0
-                0xBE8C_246A,  // s_and_saveexec_b64 s[12:13], vcc
-                0xBF88_0001,  // s_cbranch_execz past the body
-                0x7E04_0206,  // v_mov_b32 v2, s6
-                0xBEFE_040C,  // s_mov_b64 exec, s[12:13]
-            ],
-        );
-        assert_eq!(skips(&two), 2);
-        let pure = pure_skips(&two, false);
-        assert_eq!(pure.len(), 2);
-        let none = std::collections::HashSet::new();
-        let first: std::collections::HashSet<usize> = [pure[0]].into();
-        let one = without_some_skips(&two, false, &first, &none).expect("left out");
-        assert_eq!(skips(&one), 1);
-        // the one that stays is the other, at the same block
-        assert!(one.blocks[pure[1]].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"));
-        assert!(without_some_skips(&two, false, &none, &none).is_none());
-        let all: std::collections::HashSet<usize> = pure.iter().copied().collect();
-        assert_eq!(skips(&without_some_skips(&two, false, &all, &none).expect("left out")), 0);
     }
 
     #[test]
