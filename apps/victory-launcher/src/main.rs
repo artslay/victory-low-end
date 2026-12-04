@@ -647,7 +647,7 @@ mod app {
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
                 append_log(state, if console == "series-s" {
-                    "Апскейлер: native title path (VICTORY_UPSCALER=6), FidelityFX/FSR4 отключён."
+                    "Апскейлер: запрошен native title path (VICTORY_UPSCALER=6); результат патча см. в stderr."
                 } else {
                     "Апскейлер: выбор Series X по умолчанию."
                 });
