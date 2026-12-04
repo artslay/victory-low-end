@@ -3351,10 +3351,15 @@ fn host_texture_as(
             });
             return Some((t, true));
         }
-        static ONCE_FALLBACK: std::sync::Once = std::sync::Once::new();
-        ONCE_FALLBACK.call_once(|| {
-            tracing::warn!(error = ?res.as_ref().err(), desc = ?d, "L0 overflow texture rejected by driver; falling back to default heap");
-        });
+        tracing::warn!(
+            error = ?res.as_ref().err(),
+            desc = ?d,
+            local_budget_mb = local_budget >> 20,
+            local_usage_mb = local_used >> 20,
+            shared_budget_mb = shared_budget >> 20,
+            shared_usage_mb = shared_used >> 20,
+            "L0 overflow texture rejected by driver; falling back to default heap"
+        );
     }
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
@@ -3412,16 +3417,18 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
-        tracing::warn!(
+        let size_bytes = footprint(desc).map_or(0, |info| info.size);
+        tracing::error!(
+            hresult = format_args!("{:#010x}", e.code().0 as u32),
             error = %e,
             desc = ?d,
             reserved,
-            size_bytes = footprint(desc).map_or(0, |info| info.size),
+            size_bytes,
             local_budget_mb = local_budget >> 20,
             local_usage_mb = local_used >> 20,
             shared_budget_mb = shared_budget >> 20,
             shared_usage_mb = shared_used >> 20,
-            "no host texture"
+            "host D3D12 texture allocation failed"
         );
     }
     if !reserved
