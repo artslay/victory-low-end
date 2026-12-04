@@ -939,6 +939,20 @@ pub fn save_pipeline_cache() {
     known::flush();
 }
 
+/// Whether the title's ray-tracing structure builder is enabled.
+pub fn bvh_builder_enabled() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Whether calls into XboxBvhBuilder are skipped while the builder is off.
+/// Set VICTORY_BVH_SKIP_OFF=0 to forward them instead.
+pub fn skip_bvh_builder_rt_off() -> bool {
+    static SKIP_WHEN_OFF: OnceLock<bool> = OnceLock::new();
+    *SKIP_WHEN_OFF.get_or_init(|| std::env::var_os("VICTORY_BVH_SKIP_OFF").is_none_or(|v| v != "0"))
+        && !bvh_builder_enabled()
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]
