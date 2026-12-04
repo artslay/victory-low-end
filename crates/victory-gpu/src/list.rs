@@ -160,6 +160,30 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// Runs host-library recording at the current position of a title list.
+///
+/// Thin recordings preserve the callback in their command stream, so the
+/// worker records it between the preceding and following title commands.
+#[cfg(windows)]
+pub(crate) fn external(
+    this: This,
+    work: Box<dyn FnOnce(&crate::host::HostList) + Send + 'static>,
+) -> bool {
+    if thin::on() {
+        return thin::external(this, work);
+    }
+    let Some(back) = thin::for_external(this) else {
+        return false;
+    };
+    let mut recorded = false;
+    with_state(back, |host, state| {
+        work(host);
+        state.external_compute();
+        recorded = true;
+    });
+    recorded
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
