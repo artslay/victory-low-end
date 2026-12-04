@@ -502,7 +502,13 @@ mod app {
             .current_dir(&state.root).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr))
             .creation_flags(CREATE_NO_WINDOW)
             .env("VICTORY_CONFIG", &config).env("VICTORY_GAME_DIR", &game_dir)
-            .env("VICTORY_CACHE_DIR", &cache).env("VICTORY_DATA_DIR", &data).env("VICTORY_LOG", "info");
+            .env("VICTORY_CACHE_DIR", &cache).env("VICTORY_DATA_DIR", &data).env("VICTORY_LOG", "info")
+            // RX 5700 XT (RDNA1): wave lanes 32..64, mesh tier 0. Keep
+            // translation fingerprint aligned with the runtime's compute fallback.
+            .env("VICTORY_HOST_MAX_WAVE", "64")
+            .env("VICTORY_HOST_MIN_WAVE", "32")
+            .env("VICTORY_HOST_RDNA", "1")
+            .env("VICTORY_EMULATE_MESH", "1");
         match command.spawn() {
             Ok(child) => {
                 let pid = child.id();
