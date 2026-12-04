@@ -1,7 +1,7 @@
 //! Renderer port #1: the title's 32-bit graphics heap as the card's own
 //! memory (`VICTORY_PORT_CONSTANTS`, off by default).
 //!
-//! What the title does (its executable, the routine at image
+//! What the title does (game_scarlett_master.exe, the routine at image
 //! +0x1e86440, reached at its start): one `XMemVirtualAlloc` of the five
 //! sizes it is given together (kind 0x42000: a reservation of 64 KiB
 //! pages, flags 7: graphics memory below 4 GiB, 185 MB at 0x34310000 in
@@ -68,14 +68,201 @@ const LOW: u64 = 1 << 32;
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
+/// `VICTORY_PORT_ALL_HEAPS`: extends Renderer Port #1 beyond the 32-bit
+/// graphics heap (`< 4 GiB`) to non-tile-mapped 64-bit section stretches
+/// (zero-copy `OpenExistingHeapFromAddress1` up to `VICTORY_PORT_MAX_MB`,
+/// default `1024` MiB).
+/// - `0` / unset: off (default).
+/// - `1`: `< 4 GiB` (all sizes) + `>= 4 GiB` loose windows and non-card buffers
+///   (keeps large `>= 16 MiB` static VRAM buffers in GDDR5 on 8 GB cards).
+/// - `2` / `all`: `< 4 GiB` + all `>= 4 GiB` non-tile-mapped buffers and windows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllHeapsMode {
+    Off,
+    HostOnly,
+    All,
+}
+
+fn all_heaps_mode() -> AllHeapsMode {
+    static MODE: std::sync::OnceLock<AllHeapsMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PORT_ALL_HEAPS").ok().as_deref().map(str::trim) {
+        Some("1") => AllHeapsMode::HostOnly,
+        Some("2" | "all" | "ALL") => AllHeapsMode::All,
+        _ => AllHeapsMode::Off,
+    })
+}
+
+pub(crate) fn all_heaps() -> bool {
+    all_heaps_mode() != AllHeapsMode::Off
+}
+
+pub(crate) fn all_heaps_include_big() -> bool {
+    all_heaps_mode() == AllHeapsMode::All
+}
+
+fn max_total_bytes() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let mb = std::env::var("VICTORY_PORT_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            .max(64);
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+/// `VICTORY_PORT_SMALL_MB=<MB>` (default `0` = off): selectively ports non-tile-mapped
+/// 64-bit buffers and windows of size `<= N MiB` (integer or decimal, e.g. `1`, `4`, `0.5`)
+/// in place via `OpenExistingHeapFromAddress1` (up to `VICTORY_PORT_MAX_MB`), keeping larger
+/// GPU-hot buffers in GDDR5 VRAM.
+fn small_max_bytes() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_PORT_SMALL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|&mb| mb.is_finite() && mb > 0.0)
+            .map_or(0, |mb| (mb * (1u64 << 20) as f64) as u64)
+    })
+}
+
+/// `VICTORY_PORT_REGIONS=<hex>[+<mb>],...` (default unset/off): selectively ports specific
+/// census-approved title address ranges (hex start, optional `+<MB>` span; without `+<MB>`,
+/// matches any buffer/window containing that start address) in place via
+/// `OpenExistingHeapFromAddress1` (Windows 10 + RX 580 safe).
+fn selected_regions() -> &'static [(u64, u64)] {
+    static LIST: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let Ok(raw) = std::env::var("VICTORY_PORT_REGIONS") else {
+            return Vec::new();
+        };
+        parse_selected_regions(&raw)
+    })
+}
+
+fn parse_selected_regions(raw: &str) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for item in raw.split([',', ';']) {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let (addr_s, span_mb) = match s.split_once('+') {
+            Some((a, b)) => {
+                let Some(mb) = b.trim().trim_end_matches(['m', 'M', 'b', 'B']).parse::<u64>().ok() else {
+                    continue;
+                };
+                if mb == 0 {
+                    continue;
+                }
+                (a.trim(), Some(mb))
+            }
+            None => (s, None),
+        };
+        let clean = addr_s.strip_prefix("0x").or_else(|| addr_s.strip_prefix("0X")).unwrap_or(addr_s);
+        let Ok(start) = u64::from_str_radix(clean, 16) else {
+            continue;
+        };
+        let end = match span_mb {
+            Some(mb) => start.saturating_add(mb.saturating_mul(1 << 20)),
+            None => start.saturating_add(1),
+        };
+        out.push((start, end));
+    }
+    out
+}
+
+fn matches_selected_region(at: u64, end: u64) -> bool {
+    let list = selected_regions();
+    !list.is_empty() && list.iter().any(|&(lo, hi)| at < hi && end > lo)
+}
+
+fn selective_on() -> bool {
+    !selected_regions().is_empty() || small_max_bytes() > 0
+}
+
 /// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
 /// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
+/// anything else: off, everything as before. Also enabled automatically when
+/// `VICTORY_PORT_ALL_HEAPS`, `VICTORY_PORT_REGIONS`, or `VICTORY_PORT_SMALL_MB` is set.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1")
+            || all_heaps()
+            || selective_on()
+    })
+}
+
+/// Sorted, non-overlapping virtual address ranges touched by
+/// `CopyPageMappingsBatchX` (tile-mapped GPU heaps). Never opened as a host
+/// heap under `VICTORY_PORT_ALL_HEAPS` because tile mappings into an opened
+/// heap remove the D3D12 device.
+static TILED_RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static TILED_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn insert_tiled_range(ranges: &mut Vec<(u64, u64)>, at: u64, end: u64) {
+    if at >= end {
+        return;
+    }
+    let pos = ranges.partition_point(|r| r.1 < at);
+    let mut lo = at;
+    let mut hi = end;
+    let mut remove_end = pos;
+    while remove_end < ranges.len() && ranges[remove_end].0 <= hi {
+        lo = lo.min(ranges[remove_end].0);
+        hi = hi.max(ranges[remove_end].1);
+        remove_end += 1;
+    }
+    ranges.splice(pos..remove_end, std::iter::once((lo, hi)));
+}
+
+fn overlaps_tiled(ranges: &[(u64, u64)], at: u64, end: u64) -> bool {
+    if at >= end || ranges.is_empty() {
+        return false;
+    }
+    let pos = ranges.partition_point(|r| r.1 <= at);
+    pos < ranges.len() && ranges[pos].0 < end
+}
+
+/// Records `[at, at + len)` as tile-mapped so `VICTORY_PORT_ALL_HEAPS` never
+/// opens a host heap over it, and immediately forgets any already-opened
+/// region or placed shadow overlapping it.
+pub(crate) fn note_tiled(at: u64, len: u64) {
+    if len == 0 || !(all_heaps() || selective_on() || crate::copy_census::on()) {
+        return;
+    }
+    let end = at.saturating_add(len);
+    {
+        let mut ranges = TILED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        insert_tiled_range(&mut ranges, at, end);
+        let lo = ranges.first().map_or(0, |r| r.0);
+        let hi = ranges.last().map_or(0, |r| r.1);
+        TILED_BOUNDS[0].store(lo, Ordering::Relaxed);
+        TILED_BOUNDS[1].store(hi, Ordering::Relaxed);
+    }
+    if touches(at as usize, len as usize) {
+        crate::inplace::title_memory_freeing(at as usize, len as usize);
+    }
+}
+
+pub(crate) fn is_tiled_range(at: u64, len: u64) -> bool {
+    let Some(end) = at.checked_add(len.max(1)) else {
+        return false;
+    };
+    is_tiled(at, end)
+}
+
+fn is_tiled(at: u64, end: u64) -> bool {
+    let hi = TILED_BOUNDS[1].load(Ordering::Relaxed);
+    if hi == 0 || at >= hi || end <= TILED_BOUNDS[0].load(Ordering::Relaxed) {
+        return false;
+    }
+    let ranges = TILED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    overlaps_tiled(&ranges, at, end)
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -103,16 +290,49 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or (under `VICTORY_PORT_ALL_HEAPS=1|2`, `VICTORY_PORT_REGIONS`, or
+/// `VICTORY_PORT_SMALL_MB`) a non-tile-mapped range matching the policy.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    let Some(end) = at.checked_add(len) else { return false };
+    if len == 0 {
+        return false;
+    }
+    if all_heaps() {
+        return !is_tiled(at, end);
+    }
+    let constants_on = std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1");
+    if constants_on && end <= LOW {
+        return true;
+    }
+    if selective_on() && !is_tiled(at, end) {
+        if matches_selected_region(at, end) {
+            return true;
+        }
+        let small = small_max_bytes();
+        if small > 0 && len <= small {
+            return true;
+        }
+    }
+    false
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
-pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+///
+/// When `big` is `true` (a large `>= 16 MiB` buffer that `cards` would keep in
+/// local VRAM), `< 4 GiB` ranges are still ported (32-bit constant ring), while
+/// `>= 4 GiB` ranges stay in VRAM unless `VICTORY_PORT_ALL_HEAPS=2` or
+/// explicitly listed in `VICTORY_PORT_REGIONS`.
+pub(crate) fn place_for(start: u64, len: u64, window: bool, big: bool) -> Option<Placed> {
     if !wanted(start, len) {
+        return None;
+    }
+    if big
+        && start.saturating_add(len) > LOW
+        && !all_heaps_include_big()
+        && !matches_selected_region(start, start.saturating_add(len))
+    {
         return None;
     }
     let host = crate::host::host()?;
@@ -150,7 +370,8 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
         None => {
-            let region = open_region(device, at, end)?;
+            let live_bytes: u64 = regions.iter().map(|r| r.end - r.start).sum();
+            let region = open_region(device, at, end, live_bytes)?;
             regions.push(region);
             let n = regions.len() - 1;
             let r = &regions[n];
@@ -169,20 +390,50 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+fn open_region(device: &ID3D12Device, at: u64, end: u64, live_bytes: u64) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
     let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
-    if first < LOW && first + bytes > LOW {
+    if !all_heaps() && first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
+    let shrink_to_asked = |first: &mut u64, bytes: &mut u64, offset: &mut u64| {
+        *offset += at - *first;
+        *first = at;
+        *bytes = end - at;
+    };
     if bytes > MOST {
         // Only what was asked for.
-        offset += at - first;
-        (first, bytes) = (at, end - at);
+        shrink_to_asked(&mut first, &mut bytes, &mut offset);
+    }
+    if all_heaps() || selective_on() {
+        // In selective mode (VICTORY_PORT_REGIONS / VICTORY_PORT_SMALL_MB) without
+        // ALL_HEAPS, only open the requested `[at, end)` range for `>= 4 GiB`
+        // allocations (or `< 4 GiB` when VICTORY_PORT_CONSTANTS=1 is off) so
+        // selecting one small/census-picked region does not lock a huge stretch.
+        let constants_on = std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1");
+        if selective_on() && !all_heaps() && !(constants_on && end <= LOW) && (first < at || first + bytes > end) {
+            shrink_to_asked(&mut first, &mut bytes, &mut offset);
+        }
+        // Never open a stretch that overlaps a tile-mapped range; fall back to
+        // just the requested `[at, end)` if the surrounding stretch touches one.
+        if is_tiled(first, first.saturating_add(bytes)) {
+            shrink_to_asked(&mut first, &mut bytes, &mut offset);
+            if is_tiled(first, first.saturating_add(bytes)) {
+                return Err((3, "range overlaps tile-mapped GPU memory".to_owned()));
+            }
+        }
+        // Keep total locked RAM bounded by `VICTORY_PORT_MAX_MB` (default 1024 MiB).
+        let cap = max_total_bytes();
+        if live_bytes.saturating_add(bytes) > cap {
+            shrink_to_asked(&mut first, &mut bytes, &mut offset);
+            if live_bytes.saturating_add(bytes) > cap {
+                return Err((3, format!("over VICTORY_PORT_MAX_MB ({} MB live + {} KB)", live_bytes >> 20, bytes >> 10)));
+            }
+        }
     }
     if bytes > MOST {
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
@@ -291,8 +542,25 @@ pub(crate) fn log(frames: f64) {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let mut parts: Vec<String> = Vec::new();
+    match all_heaps_mode() {
+        AllHeapsMode::Off => {}
+        AllHeapsMode::HostOnly => parts.push("VICTORY_PORT_ALL_HEAPS=1".to_owned()),
+        AllHeapsMode::All => parts.push("VICTORY_PORT_ALL_HEAPS=2".to_owned()),
+    }
+    if std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1") {
+        parts.push("VICTORY_PORT_CONSTANTS=1".to_owned());
+    }
+    if !selected_regions().is_empty() {
+        parts.push(format!("VICTORY_PORT_REGIONS({})", selected_regions().len()));
+    }
+    let small = small_max_bytes();
+    if small > 0 {
+        parts.push(format!("VICTORY_PORT_SMALL_MB={:.2}", small as f64 / (1024.0 * 1024.0)));
+    }
+    let label = if parts.is_empty() { "VICTORY_PORT_CONSTANTS=1".to_owned() } else { parts.join("+") };
     tracing::info!(
-        "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
+        "renderer port 1 ({label}): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
          forgotten (other pages mapped there)",
@@ -328,6 +596,35 @@ mod tests {
         assert!(!low(0xffff_0000, 0x2_0000));
         assert!(!low(0xe_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
+    }
+
+    #[test]
+    fn tiled_ranges_merge_and_exclude_overlaps() {
+        let mut ranges = Vec::new();
+        insert_tiled_range(&mut ranges, 0x2000_0000, 0x2010_0000);
+        insert_tiled_range(&mut ranges, 0x2020_0000, 0x2030_0000);
+        assert_eq!(ranges, vec![(0x2000_0000, 0x2010_0000), (0x2020_0000, 0x2030_0000)]);
+        assert!(!overlaps_tiled(&ranges, 0x1ff0_0000, 0x2000_0000));
+        assert!(overlaps_tiled(&ranges, 0x1ff0_0000, 0x2000_0001));
+        assert!(!overlaps_tiled(&ranges, 0x2010_0000, 0x2020_0000));
+        assert!(overlaps_tiled(&ranges, 0x2008_0000, 0x2028_0000));
+        // Bridge the gap — merges into one interval.
+        insert_tiled_range(&mut ranges, 0x2010_0000, 0x2020_0000);
+        assert_eq!(ranges, vec![(0x2000_0000, 0x2030_0000)]);
+        assert!(overlaps_tiled(&ranges, 0x2015_0000, 0x2016_0000));
+    }
+
+    #[test]
+    fn selected_regions_parser_handles_hex_and_optional_mb_span() {
+        let parsed = parse_selected_regions("0x34e00000+192, e1c00000, 0x200000000+64m, nope, 0x1000+0");
+        assert_eq!(
+            parsed,
+            vec![
+                (0x34e0_0000, 0x34e0_0000 + (192 << 20)),
+                (0xe1c0_0000, 0xe1c0_0001),
+                (0x2_0000_0000, 0x2_0000_0000 + (64 << 20)),
+            ]
+        );
     }
 
     /// A stretch of a reserved section, mapped as `xmem` maps physical
