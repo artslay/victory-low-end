@@ -2139,7 +2139,17 @@ pub(crate) extern "system" fn create_heap(
     } else {
         match Memory::zeroed(size, 64) {
             Ok(memory) => (memory.address(), Some(memory)),
-            Err(hr) => return hr,
+            Err(hr) => {
+                tracing::error!(
+                    hr = format_args!("{:#010x}", hr as u32),
+                    bytes = size,
+                    descriptor_kind = desc.kind,
+                    descriptor_count = desc.count,
+                    flags = format_args!("{:#x}", desc.flags),
+                    "descriptor heap backing allocation failed"
+                );
+                return hr;
+            }
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
