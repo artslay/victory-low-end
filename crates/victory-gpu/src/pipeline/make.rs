@@ -230,7 +230,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if p.compute() && compute_waits() && compute_room(frame) {
             // Made here, or waited for while a worker makes it.
             let began = Instant::now();
-            p.make();
+            p.make(false);
             compute_spent(frame, began.elapsed());
             return p.made.get()?.as_ref();
         }
@@ -322,7 +322,7 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    p.make();
+    p.make(false);
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -546,7 +546,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make(false);
         }
         return;
     }
