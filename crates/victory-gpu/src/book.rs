@@ -304,6 +304,16 @@ fn texture_address(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Opti
     }
 }
 
+/// The descriptor address of a texture, when the diagnostic book is active.
+pub(crate) fn address(texture: &ID3D12Resource) -> Option<u64> {
+    if !on() {
+        return None;
+    }
+    // SAFETY: the caller holds a live D3D12 resource.
+    let desc = unsafe { texture.GetDesc() };
+    texture_address(texture, &desc)
+}
+
 /// `resource` was made; `what` it is (a name given later replaces it).
 pub(crate) fn made(resource: &ID3D12Resource, what: impl FnOnce() -> String) {
     if !on() {
