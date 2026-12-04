@@ -2036,6 +2036,7 @@ impl HostHeap {
             let [local_budget, local_used, shared_budget, shared_used] =
                 host.video_memory().unwrap_or_default();
             tracing::error!(
+                hresult = format_args!("{:#010x}", error.code().0 as u32),
                 error = %error,
                 sampler,
                 title_descriptors = count,
