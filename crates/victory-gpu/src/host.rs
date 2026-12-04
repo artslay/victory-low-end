@@ -14886,3 +14886,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// Directory containing the title's files, supplied by the HLE loader.
+static TITLE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Records the directory containing the title's files.
+pub fn set_title_dir(dir: &std::path::Path) {
+    let _ = TITLE_DIR.set(dir.to_path_buf());
+}
