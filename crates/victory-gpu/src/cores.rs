@@ -32,6 +32,27 @@ fn cpu_sets_full() -> Vec<(u32, u8, u8, u8)> {
     sets
 }
 
+/// One logical processor from each physical core, preferring the fastest
+/// efficiency class. The title's soft-affinity scheduler uses these as
+/// distinct physical-core targets.
+pub fn title_physical_cores() -> &'static [(u32, u8)] {
+    static CORES: std::sync::OnceLock<Vec<(u32, u8)>> = std::sync::OnceLock::new();
+    CORES.get_or_init(|| {
+        let records = cpu_sets_full();
+        let fastest = records.iter().map(|record| record.1).max().unwrap_or(0);
+        let mut seen = Vec::new();
+        let mut cores = Vec::new();
+        for &(id, class, core, logical_processor) in &records {
+            if class == fastest && !seen.contains(&core) {
+                seen.push(core);
+                cores.push((id, logical_processor));
+            }
+        }
+        tracing::info!(cores = ?cores, "one logical processor per physical core for title threads");
+        cores
+    }).as_slice()
+}
+
 fn cpu_sets() -> Vec<(u32, u8, u8)> {
     cpu_sets_full().into_iter().map(|(id, eff, core, _)| (id, eff, core)).collect()
 }
