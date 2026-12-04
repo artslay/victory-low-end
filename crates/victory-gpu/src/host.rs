@@ -3041,6 +3041,8 @@ struct CardRange {
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
+    /// Its compare was recorded ahead of the shaders' writes.
+    ahead: bool,
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
@@ -6340,6 +6342,7 @@ impl Host {
                     span,
                     at,
                     compared,
+                    ahead: flown,
                     picked: false,
                 });
                 if compared {
@@ -6359,6 +6362,7 @@ impl Host {
                     span,
                     at,
                     compared: true,
+                    ahead: false,
                     picked: true,
                 });
                 at += span.pieces;
