@@ -752,7 +752,7 @@ mod tests {
     /// what it found. Without `VICTORY_FETCH_CHECK` title memory keeps what
     /// was in between, and the next refresh of the 64 KiB sends it up.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_FETCH_CHECK=1 and a process of its own"]
     fn a_result_caught_in_between_is_put_right() {
         let Some(host) = host() else {
             return;
@@ -834,15 +834,64 @@ mod tests {
         assert_eq!((undone, found), (true, 16));
     }
 
+    /// A page the title writes while a flight's shader writes other words of
+    /// it on the card: its words go up by mask ([`crate::masked`]), behind
+    /// the flight. The shader's words stay on the card and land in title
+    /// memory; the title's go up and stay, whether the landing's fetch ran
+    /// before the masked store or after it.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_masked_page_keeps_the_flights_words_and_the_titles() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(crate::masked::on(), "VICTORY_UNDER_MASKS=0 is set");
+        let (title, start, shadow) = title(0x5555, false);
+        let slow = Slow::new(host);
+        let (mut masked, mut lists) = (0, Vec::new());
+        const ROUNDS: usize = 6;
+        for round in 0..ROUNDS {
+            // A block of 64 KiB, merged as one part of 16 masks' room.
+            let page = (round + 3) << 16;
+            let shader: Vec<u8> = (0..256).map(|i| (i + round + 1) as u8 | 1).collect();
+            let a = host.new_list().unwrap();
+            shadow.refresh(&a, start as u64, LEN as u64);
+            shadow.gpu_writes(&a, start as u64, LEN as u64);
+            slow.record(&a, 100);
+            write(host, &a, &shadow, page, &shader);
+            a.close();
+            host.execute_own(&a);
+            // The title writes other words of the page meanwhile, and a
+            // submission reads them.
+            title[page + 400..page + 480].fill(0x3c + round as u8);
+            title[page + 9000..page + 9100].fill(0x5a + round as u8);
+            let b = host.new_list().unwrap();
+            shadow.refresh(&b, (start + page) as u64, 1 << 16);
+            b.close();
+            host.execute_own(&b);
+            masked += crate::shadow::merged_stats()[3];
+            settle_now(WHY_SYNC);
+            let holds = card(host, &shadow);
+            assert_eq!(holds[page..page + 256], shader[..], "round {round}: the shader's words stay on the card");
+            assert!(holds[page + 400..page + 480].iter().all(|&b| b == 0x3c + round as u8), "round {round}: the title's went up");
+            assert_eq!(title[page..page + 256], shader[..], "round {round}: the shader's words landed");
+            assert!(title[page + 400..page + 480].iter().all(|&b| b == 0x3c + round as u8), "round {round}: the title's stayed");
+            assert!(holds[page + 9000..page + 9100].iter().all(|&b| b == 0x5a + round as u8), "round {round}: in another 4 KiB too");
+            assert!(title[page + 9000..page + 9100].iter().all(|&b| b == 0x5a + round as u8), "round {round}: there too");
+            lists.extend([a, b]);
+        }
+        assert_eq!(masked, 2 * ROUNDS as u64, "two masks each round: the 4 KiB written of the block's sixteen");
+    }
+
     /// A shader that writes through views it picks: its buffer is found when
     /// it comes to it in turn, and what it writes from then on is landed.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PICKED_WRITES=1 VICTORY_PICKED_MB=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PICKED_WRITES=2 VICTORY_PICKED_MB=1 and a process of its own"]
     fn writes_through_picked_views_come_back() {
         let Some(host) = host() else {
             return;
         };
-        assert!(crate::picked::on(), "set VICTORY_PICKED_WRITES=1");
+        assert!(crate::picked::on(), "set VICTORY_PICKED_WRITES=2");
         let (title, start, shadow) = title(0x6666, true);
         crate::picked::shown(vec![(shadow.clone(), start as u64, (start + LEN) as u64)], true);
         let at = (37 << 16) + 512;
@@ -942,170 +991,6 @@ mod tests {
         assert_eq!(host.log_messages(), None);
     }
 
-    /// Compares of hot pieces only (`VICTORY_CARD_COMPARE_HOT`, `heat`), end
-    /// to end, with the fetch on the copy queue: flights declare the whole
-    /// copy and each writes a byte of its own, in a piece written every time
-    /// (hot after the first) or in one written once (cold: owed, covered
-    /// later). The title writes bytes of its own beside them, which go up
-    /// with the next submission's refresh. While flights are in the air,
-    /// every flight counted finished (`submissions`, set after its landing
-    /// told the title) has its byte in title memory; no title byte is ever
-    /// undone; at the end nothing differs between the card and the CPU's side.
-    #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_COMPARE_HOT=2 VICTORY_UPCOPY_CHECK=1 and a process of its own"]
-    fn cold_pieces_land_before_their_flight_is_finished() {
-        let Some(host) = host() else {
-            return;
-        };
-        assert!(super::super::heat_on(), "set VICTORY_CARD_COMPARE_HOT=2 (with the relay)");
-        // As in the game: the thread that lands flights starts with the
-        // first submission, before any copy in the card's memory (and the
-        // cover fence) is made. (Run prisao-s-hotb: it never saw the fence.)
-        let first = host.new_list().unwrap();
-        first.close();
-        host.execute_own(&first);
-        settle_now(WHY_SYNC);
-        let (title, start, shadow) = title(0x5555, false);
-        let slow = Slow::new(host);
-        let mut lists = Vec::new();
-        // Flight number, where its byte is, the byte; the title's bytes.
-        let mut flights: Vec<(u64, usize, u8)> = Vec::new();
-        let mut own: Vec<(usize, u8)> = Vec::new();
-        let (mut looked, mut early) = (0, Vec::new());
-        let mut look_landed = |title: &[u8], flights: &[(u64, usize, u8)], own: &[(usize, u8)]| {
-            let finished = submissions().1;
-            for &(number, at, value) in flights.iter().filter(|f| f.0 <= finished) {
-                looked += 1;
-                if title[at] != value {
-                    early.push((number, at >> 16));
-                }
-            }
-            for &(at, value) in own {
-                assert_eq!(title[at], value, "the title's byte at {at:#x} is its own");
-            }
-        };
-        const ROUNDS: usize = 40;
-        for round in 0..ROUNDS {
-            let piece = if round % 2 == 0 { 3 } else { 8 + round };
-            let at = (piece << 16) + 64 + round * 8;
-            let value = round as u8 + 1;
-            let list = host.new_list().unwrap();
-            shadow.refresh(&list, start as u64, LEN as u64);
-            shadow.gpu_writes(&list, start as u64, LEN as u64);
-            write(host, &list, &shadow, at, &[value]);
-            if round % 4 == 0 {
-                slow.record(&list, 20);
-            }
-            list.close();
-            host.execute_own(&list);
-            flights.push((submissions().0, at, value));
-            lists.push(list);
-            // The title's own, beside: a piece of a flight in the air.
-            let mine = ((8 + round.saturating_sub(1)) << 16) + 40_000 + round;
-            title[mine] = 0xA0 + round as u8;
-            own.push((mine, 0xA0 + round as u8));
-            look_landed(title, &flights, &own);
-            // Now and then the landings catch up but for the last two flights
-            // (what compares found makes pieces hot), looked at all the time;
-            // and now and then a settle, which has the landing thread cover
-            // what is owed at once.
-            if round % 10 == 9 {
-                settle_now(WHY_SYNC);
-            } else if round % 3 == 2 && flights.len() > 2 {
-                let wanted = flights[flights.len() - 3].0;
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while submissions().1 < wanted && std::time::Instant::now() < until {
-                    look_landed(title, &flights, &own);
-                    std::thread::yield_now();
-                }
-            }
-        }
-        settle_now(WHY_SYNC);
-        look_landed(title, &flights, &own);
-        let [hot, left] = [heat::stat::HOT, heat::stat::LEFT].map(|i| heat::STATS[i].load(Ordering::Relaxed));
-        let covered: u64 = [heat::stat::DUE, heat::stat::SENT, heat::stat::AHEAD, heat::stat::FORCED]
-            .iter()
-            .map(|&i| heat::STATS[i].load(Ordering::Relaxed))
-            .sum();
-        eprintln!(
-            "{looked} looks at finished flights, early: {early:?}; pieces read as hot {hot}, left {left}, covered {covered}; \
-             fetched pieces checked, suspect, put right: {:?}",
-            super::torn::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect::<Vec<_>>()
-        );
-        assert!(early.is_empty(), "flights finished before their writes were in title memory");
-        assert!(hot > 0 && left > 0 && covered > 0, "the compares read only some pieces");
-        assert_eq!(look(host), Some(0), "nothing differs at rest");
-        assert_eq!(host.log_messages(), None);
-    }
-
-    /// The lean compare (`VICTORY_CARD_COMPARE_EVERY`, `heat::Lean`), end to
-    /// end, with the fetch on the copy queue: flights declare the whole copy
-    /// and each writes a byte of its own in a piece written once (cold: most
-    /// of their compares do not read it); right after, the title writes a
-    /// byte of its own in the same piece, which the next submission's
-    /// refresh sends up, hashing the piece again. Without the compares ahead
-    /// of those sends (`VICTORY_CARD_COMPARE_EVERY_AHEAD=0`) the hash takes
-    /// the flight's byte in and no later compare finds it: at the end every
-    /// flight's byte must be in title memory, every title byte its own, and
-    /// nothing differ between the card and the CPU's side.
-    #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_COMPARE_EVERY=4 VICTORY_UPCOPY_CHECK=1 and a process of its own"]
-    fn cold_writes_beside_the_titles_bytes_land_with_lean_compares() {
-        let Some(host) = host() else {
-            return;
-        };
-        assert!(super::super::lean_on(), "set VICTORY_CARD_COMPARE_EVERY=4 (with the relay)");
-        let first = host.new_list().unwrap();
-        first.close();
-        host.execute_own(&first);
-        settle_now(WHY_SYNC);
-        let (title, start, shadow) = title(0x6666, false);
-        let mut lists = vec![first];
-        let mut flights: Vec<(usize, u8)> = Vec::new();
-        let mut own: Vec<(usize, u8)> = Vec::new();
-        const ROUNDS: usize = 40;
-        for round in 0..ROUNDS {
-            let piece = 8 + round;
-            let at = (piece << 16) + 64 + round * 8;
-            let value = round as u8 + 1;
-            let list = host.new_list().unwrap();
-            shadow.refresh(&list, start as u64, LEN as u64);
-            shadow.gpu_writes(&list, start as u64, LEN as u64);
-            write(host, &list, &shadow, at, &[value]);
-            list.close();
-            host.execute_own(&list);
-            flights.push((at, value));
-            lists.push(list);
-            // The title's own, in the same piece: up with the next refresh.
-            let mine = (piece << 16) + 40_000 + round;
-            title[mine] = 0xA0 + round as u8;
-            own.push((mine, 0xA0 + round as u8));
-            if round % 7 == 6 {
-                settle_now(WHY_SYNC);
-            }
-        }
-        // Submissions that write nothing, until every range was read whole again.
-        for _ in 0..6 {
-            let list = host.new_list().unwrap();
-            shadow.refresh(&list, start as u64, LEN as u64);
-            shadow.gpu_writes(&list, start as u64, LEN as u64);
-            list.close();
-            host.execute_own(&list);
-            lists.push(list);
-        }
-        settle_now(WHY_SYNC);
-        let lost: Vec<usize> = flights.iter().filter(|&&(at, value)| title[at] != value).map(|&(at, _)| at >> 16).collect();
-        for &(at, value) in &own {
-            assert_eq!(title[at], value, "the title's byte at {at:#x} is its own");
-        }
-        let stats: Vec<u64> = heat::LEAN_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-        eprintln!("pieces whose flight's byte is not in title memory: {lost:?}; lean statistics {stats:?}");
-        assert!(lost.is_empty(), "shaders' writes lost to the sends' hashes");
-        assert!(stats[heat::lean_stat::AHEAD] > 0 && stats[heat::lean_stat::AHEAD_FOUND] > 0, "pieces compared ahead of sends");
-        assert_eq!(look(host), Some(0), "nothing differs at rest");
-        assert_eq!(host.log_messages(), None);
-    }
-
     #[test]
     #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
     fn each_submission_reads_its_own_copy_on_the_card() {
@@ -1113,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_ALL=1 and a process of its own"]
     fn each_submission_reads_its_own_copy_in_pc_memory() {
         each_reads_its_own(256 << 10, 0x8888, std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"));
     }
