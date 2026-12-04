@@ -41,7 +41,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 const CHUNK: usize = 1024;
 
 /// A call into a host library at this exact position in the title's stream.
-type ExternalWork = Box<dyn FnOnce(&crate::host::HostList) + Send + 'static>;
+pub(crate) type ExternalWork = Box<dyn FnOnce(&crate::host::HostList) + Send + 'static>;
 static EXTERNAL_ID: AtomicU64 = AtomicU64::new(1);
 static EXTERNAL_WORK: OnceLock<Mutex<HashMap<u64, ExternalWork>>> = OnceLock::new();
 
