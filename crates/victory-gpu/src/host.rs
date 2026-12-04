@@ -13873,7 +13873,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("SimLauncher"),
@@ -13886,7 +13886,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        set_title_icon(hwnd);
+        Ok(hwnd)
     }
 }
 
@@ -14893,4 +14895,33 @@ static TITLE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 /// Records the directory containing the title's files.
 pub fn set_title_dir(dir: &std::path::Path) {
     let _ = TITLE_DIR.set(dir.to_path_buf());
+}
+
+/// The logo a title's `MicrosoftGame.config` names (`attribute="file"`), in `dir`.
+fn title_logo(dir: &std::path::Path, attribute: &str) -> Option<std::path::PathBuf> {
+    let config = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case("MicrosoftGame.config"))?;
+    let text = std::fs::read_to_string(config.path()).ok()?;
+    let at = text.find(&format!("{attribute}=\""))? + attribute.len() + 2;
+    let name = &text[at..at + text[at..].find('\"')?];
+    Some(dir.join(name))
+}
+
+/// Applies VICTORY_ICON or the title's MicrosoftGame.config logos to the window.
+fn set_title_icon(hwnd: HWND) {
+    let own = std::env::var_os("VICTORY_ICON").and_then(|path| std::fs::read(path).ok());
+    for (attribute, which) in [("Square150x150Logo", ICON_BIG), ("Square44x44Logo", ICON_SMALL)] {
+        let logo = || title_logo(TITLE_DIR.get()?, attribute).and_then(|path| std::fs::read(path).ok());
+        let Some(png) = own.clone().or_else(logo) else {
+            continue;
+        };
+        // SAFETY: the bytes are a PNG icon resource; the icon is kept for the process lifetime.
+        let icon = unsafe { CreateIconFromResourceEx(&png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) };
+        if let Ok(icon) = icon {
+            // SAFETY: hwnd is our live window and icon is a valid HICON.
+            unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize))) };
+        }
+    }
 }
