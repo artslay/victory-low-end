@@ -7113,6 +7113,25 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
+/// Every live copy of any of title memory `[from, to)` that the tables name,
+/// with which, under their locks: `each` may only look. False if one was
+/// busy, which is not waited for (diagnostics: `crate::clobber`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn live_in(from: usize, to: usize, each: &mut dyn FnMut(&'static str, &Shadow)) -> bool {
+    // One asking at a time, and one table: none is busy because of another asking.
+    static ASKING: Mutex<()> = Mutex::new(());
+    let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, to) = (from as u64, to as u64);
+    // (All that start below: asked a few times a second.)
+    let buffers = BUFFERS.try_read().map(|map| {
+        map.range(..(to, 0)).filter(|(_, e)| e.end > from).filter_map(|(_, e)| e.shadow.as_deref()).for_each(|s| each("buffer", s));
+    });
+    let loose = LOOSE.try_read().map(|map| map.range(..(to, 0)).filter(|(k, _)| k.0 + k.1 > from).for_each(|(_, s)| each("window", s)));
+    let exact = EXACT.try_lock().map(|map| map.1.range(..(to, 0)).filter(|(k, _)| k.0 + k.1 > from).for_each(|(_, (s, _))| each("view", s)));
+    buffers.is_ok() && loose.is_ok() && exact.is_ok()
+}
+
+
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let found = lookup(address, len, false);
     if crate::copy_census::on()
