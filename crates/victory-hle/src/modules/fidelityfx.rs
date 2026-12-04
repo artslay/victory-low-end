@@ -265,7 +265,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     // AMD frame generation on the upscaled frames
     // (`VICTORY_FIDELITYFX_FRAMEGEN=1` analytical 3.x, `4` ML 4.0.2 with title camera).
-    #[cfg(feature = "framegen")]
+    #[cfg(windows)]
     if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
         && matches!(mode.as_str(), "1" | "4")
     {
@@ -827,7 +827,7 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
-        #[cfg(feature = "framegen")]
+        #[cfg(windows)]
         {
             let frame = frame_inputs(&title, ctx.creation.description.flags);
             list.frame_generation_inputs(
@@ -887,7 +887,7 @@ fn record_dispatch(
 /// `ffxDispatchDescUpscale` after the sizes (sharpening, sharpness, frame
 /// time, pre-exposure, reset, camera near/far/fov/scale, flags) and its
 /// context's creation `flags`.
-#[cfg(feature = "framegen")]
+#[cfg(windows)]
 fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
     let f = |i: usize| f32::from_bits(d.settings[i]);
     victory_gpu::external::FrameInputs {
