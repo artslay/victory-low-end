@@ -138,6 +138,16 @@ pub use shader::{
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Whether ray-tracing node tests must return a miss
+/// (`VICTORY_RT_MISS=1`).
+///
+/// This changes translated shader code; `victory-gpu` includes the setting
+/// in its shader-cache key.
+pub fn rt_miss() -> bool {
+    static MISS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MISS.get_or_init(|| std::env::var_os("VICTORY_RT_MISS").is_some_and(|value| value == "1"))
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
