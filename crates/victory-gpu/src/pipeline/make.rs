@@ -98,7 +98,7 @@ impl Pending {
         matches!(self.shaders.as_slice(), [cs] if cs.stage == "compute")
     }
 
-    fn make(&self) {
+    fn make(self: &Arc<Self>, screens_only: bool) {
         let trace = std::env::var("VICTORY_PIPELINE_TRACE").ok();
         // Serializes the trace's writes: workers otherwise interleave lines.
         static TRACE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -110,12 +110,23 @@ impl Pending {
                 let _ = writeln!(f, "start\t{}\t{}", self.key, shaders.join(","));
             }
         }
-        self.made.get_or_init(|| {
-            let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            made
-        });
+        if self.made.get().is_none() {
+            let made = if is_bad_key(&self.key) {
+                SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                None
+            } else {
+                let _building = crate::timeline::span("pipeline: build a host pipeline");
+                let began = Instant::now();
+                let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
+                let _compiling = Compile::begin(slot, self, screens_only);
+                let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                drop(_compiling);
+                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                made
+            };
+            let _ = self.made.set(made);
+        }
         if let Some(path) = &trace {
             use std::io::Write;
             let _trace = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -550,6 +561,169 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// Pipelines not made for being on the list of those the driver's compiler crashes on.
+static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = keys.get_or_insert_with(|| {
+        if std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
+            return Default::default();
+        }
+        let listed = super::library::folder()
+            .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
+            .unwrap_or_default();
+        listed.lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    });
+    f(keys)
+}
+
+fn is_bad_key(key: &str) -> bool { bad_keys(|keys| keys.contains(key)) }
+
+/// Enabled by default; set VICTORY_COMPILER_GUARD=0 to disable.
+fn guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPILER_GUARD").is_none_or(|value| value != "0"))
+}
+
+const MAX_SLOTS: usize = 128;
+static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool)>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct Compile { slot: usize }
+
+impl Compile {
+    fn begin(slot: usize, pending: &Arc<Pending>, screens_only: bool) -> Self {
+        if slot < MAX_SLOTS && guard_on() {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.len() < MAX_SLOTS { jobs.resize(MAX_SLOTS, None); }
+            jobs[slot] = Some((pending.clone(), screens_only));
+            COMPILING.set(true);
+        }
+        Self { slot }
+    }
+}
+
+impl Drop for Compile {
+    fn drop(&mut self) {
+        if COMPILING.replace(false) && self.slot < MAX_SLOTS {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = jobs.get_mut(self.slot) { *job = None; }
+        }
+    }
+}
+
+/// Installs a vectored handler for low-address access violations on a worker
+/// while it is inside the D3D12 driver's pipeline compiler.
+fn guard_start() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !guard_on() { return; }
+    ONCE.call_once(|| {
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            tracing::warn!("no event for driver compiler guard; compiler faults are not isolated");
+            return;
+        }
+        CRASH_EVENT.store(event as usize, Ordering::Release);
+        if let Err(error) = std::thread::Builder::new().name("victory-pipeline-watch".into()).spawn(watch) {
+            tracing::warn!(error = %error, "could not start driver compiler watcher");
+            return;
+        }
+        unsafe { AddVectoredExceptionHandler(1, Some(compiler_crashed)); }
+        tracing::info!("D3D12 driver compiler guard is active (VICTORY_COMPILER_GUARD=0 disables it)");
+    });
+}
+
+unsafe extern "system" fn compiler_crashed(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
+    const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+    const CONTINUE_SEARCH: i32 = 0;
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != ACCESS_VIOLATION
+        || record.NumberParameters < 2
+        || record.ExceptionInformation[1] >= 0x10000
+        || !COMPILING.try_with(|cell| cell.get()).unwrap_or(false)
+    {
+        return CONTINUE_SEARCH;
+    }
+    let slot = WORKER_SLOT.try_with(|cell| cell.get()).unwrap_or(usize::MAX);
+    if slot >= MAX_SLOTS { return CONTINUE_SEARCH; }
+    let _ = COMPILING.try_with(|cell| cell.set(false));
+    FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    FAULT_RIP[slot].store(unsafe { (*(*info).ContextRecord).Rip }, Ordering::Relaxed);
+    CRASHED[slot].store(true, Ordering::Release);
+    let event = CRASH_EVENT.load(Ordering::Acquire);
+    if event != 0 { unsafe { SetEvent(event as windows_sys::Win32::Foundation::HANDLE) }; }
+    loop { unsafe { Sleep(u32::MAX - 1) }; }
+}
+
+fn watch() {
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    loop {
+        let event = CRASH_EVENT.load(Ordering::Acquire);
+        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, INFINITE) };
+        for slot in 0..MAX_SLOTS {
+            if CRASHED[slot].swap(false, Ordering::AcqRel) { lost(slot); }
+        }
+    }
+}
+
+fn lost(slot: usize) {
+    let job = {
+        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get_mut(slot).and_then(Option::take)
+    };
+    let Some((pending, screens_only)) = job else { return; };
+    tracing::error!(
+        key = pending.key,
+        shaders = ?pending.shaders,
+        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
+        "D3D12 driver's shader compiler faulted on this pipeline; it is skipped and the worker is replaced"
+    );
+    let already_known = bad_keys(|keys| !keys.insert(pending.key.clone()));
+    if !already_known && let Some(dir) = super::library::folder() {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt")) {
+            let _ = writeln!(file, "{} ended the compiler in a run: {:?}", pending.key, pending.shaders);
+        }
+    }
+    let _ = pending.made.set(None);
+    if pending.was_slow.swap(false, Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now = queue.slow_now.saturating_sub(1);
+        AVAILABLE.notify_all();
+    }
+    {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 { drained(); }
+    if !spawn_worker(screens_only) {
+        tracing::warn!("could not replace pipeline worker after a driver compiler fault");
+    }
+}
+
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
@@ -581,57 +755,56 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+            std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
-        tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        tracing::info!(workers, screens, compiler_guard = guard_on(), "pipeline workers");
+        guard_start();
+        let mut running = false;
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                // The driver compiles pipelines on this thread, recursively:
-                // NVIDIA's compiler (nvgpucomp64) overflowed the default 2 MB
-                // on a world compute program and refused it as out of memory.
-                .stack_size(PIPELINE_STACK)
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
-            }
+            if spawn_worker(i >= workers) { running = true; }
         }
         running
     })
+}
+
+fn spawn_worker(screens_only: bool) -> bool {
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name(format!("victory-pipelines-{slot}"))
+        .stack_size(PIPELINE_STACK)
+        .spawn(move || {
+            WORKER_SLOT.set(slot);
+            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let _ = SetThreadPriority(GetCurrentThread(), priority);
+            }
+            loop {
+                let pending = next(screens_only);
+                pending.make(screens_only);
+                if pending.was_slow.load(Ordering::Relaxed) {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.slow_now = queue.slow_now.saturating_sub(1);
+                    AVAILABLE.notify_all();
+                }
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(error = %error, "no pipeline worker");
+            false
+        }
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
