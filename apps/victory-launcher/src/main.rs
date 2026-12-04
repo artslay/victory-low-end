@@ -52,7 +52,11 @@ mod app {
     const SW_SHOWNORMAL: i32 = 1;
     const CB_ADDSTRING: u32 = 0x0143;
     const CB_GETCURSEL: u32 = 0x0147;
+    const CB_GETLBTEXT: u32 = 0x0148;
+    const CB_GETLBTEXTLEN: u32 = 0x0149;
     const CB_SETCURSEL: u32 = 0x014E;
+    const WM_SETFONT: u32 = 0x0030;
+    const DEFAULT_GUI_FONT: i32 = 17;
     const EM_SETSEL: u32 = 0x00B1;
     const EM_REPLACESEL: u32 = 0x00C2;
     const EM_SCROLLCARET: u32 = 0x00B7;
@@ -224,6 +228,11 @@ mod app {
         fn GetProcessMemoryInfo(process: Hwnd, counters: *mut ProcessMemoryCountersEx, size: u32) -> i32;
     }
 
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetStockObject(object: i32) -> *mut c_void;
+    }
+
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(dialog: *mut OpenFileNameW) -> i32;
@@ -297,6 +306,23 @@ mod app {
         unsafe { SendMessageW(hwnd, CB_ADDSTRING, 0, value.as_ptr() as isize); }
     }
 
+    fn apply_control_font(state: &AppState) {
+        let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+        if font.is_null() {
+            return;
+        }
+        for id in [
+            ID_TITLE, ID_GAME_LABEL, ID_GAME, ID_BROWSE, ID_CONSOLE_LABEL,
+            ID_CONSOLE, ID_OUTPUT_LABEL, ID_OUTPUT, ID_WATCHDOG, ID_PRECOMPILE,
+            ID_LAUNCH, ID_STATUS, ID_LOG_LABEL, ID_LOG,
+        ] {
+            let hwnd = unsafe { GetDlgItem(state.hwnd, i32::from(id)) };
+            if !hwnd.is_null() {
+                unsafe { SendMessageW(hwnd, WM_SETFONT, font as usize, 1); }
+            }
+        }
+    }
+
     fn build_controls(state: &mut AppState) {
         control(state, ID_TITLE, "STATIC", "VICTORY LOW-END", 0, 0);
         control(state, ID_GAME_LABEL, "STATIC", "Исполняемый файл игры:", 0, 0);
@@ -319,6 +345,7 @@ mod app {
         control(state, ID_LOG_LABEL, "STATIC", "Журнал запуска:", 0, 0);
         state.log = control(state, ID_LOG, "EDIT", "", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE);
         unsafe { SendMessageW(state.log, EM_SETLIMITTEXT, 1_000_000, 0); }
+        apply_control_font(state);
 
         if let Some(game) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
             set_text(state.game_edit, &game.to_string_lossy());
@@ -357,8 +384,8 @@ mod app {
         move_control(state, ID_CONSOLE, margin + 82, 124, 180, 30);
         move_control(state, ID_OUTPUT_LABEL, margin + 285, 128, 82, 22);
         move_control(state, ID_OUTPUT, margin + 370, 124, 150, 30);
-        move_control(state, ID_WATCHDOG, margin, 168, 270, 24);
-        move_control(state, ID_PRECOMPILE, margin + 285, 162, 190, 36);
+        move_control(state, ID_WATCHDOG, margin, 168, 310, 24);
+        move_control(state, ID_PRECOMPILE, margin + 320, 162, 190, 36);
         move_control(state, ID_LAUNCH, width - margin - 180, 162, 180, 36);
         move_control(state, ID_STATUS, margin, 207, width - margin * 2, 24);
         move_control(state, ID_LOG_LABEL, margin, 238, width - margin * 2, 20);
@@ -415,7 +442,33 @@ mod app {
         fs::write(path, contents).map_err(|e| format!("Не удалось записать {}: {e}", path.display()))
     }
 
-    fn combo_index(hwnd: Hwnd) -> usize { unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0).max(0) as usize } }
+    fn combo_index(hwnd: Hwnd) -> usize {
+        unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0).max(0) as usize }
+    }
+
+    fn combo_text(hwnd: Hwnd) -> String {
+        if hwnd.is_null() {
+            return String::new();
+        }
+        let selected = unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) };
+        if selected < 0 {
+            return String::new();
+        }
+        let length = unsafe {
+            SendMessageW(hwnd, CB_GETLBTEXTLEN, selected as usize, 0)
+        };
+        if length < 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = unsafe {
+            SendMessageW(hwnd, CB_GETLBTEXT, selected as usize, buffer.as_mut_ptr() as isize)
+        };
+        if copied < 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buffer[..copied as usize])
+    }
 
     fn watchdog_enabled(state: &AppState) -> bool {
         unsafe { SendMessageW(state.watchdog_check, BM_GETCHECK, 0, 0) == BST_CHECKED }
@@ -534,6 +587,7 @@ mod app {
         let game_dir = game_dir.as_path();
         let build = "diag";
         let console = if combo_index(state.console_combo) == 1 { "series-x" } else { "series-s" };
+        let console_label = if console == "series-x" { "Series X" } else { "Series S (8 GB)" };
         let runtime = state.root.join("target").join(build).join("victory.exe");
         if !runtime.is_file() {
             error_box(state.hwnd, &format!("Runtime не найден:\n{}\n\nСначала выполните scripts\\build-local.ps1 или scripts\\build-zip.ps1.", runtime.display()));
@@ -557,10 +611,11 @@ mod app {
                 command.env_remove(key);
             }
         }
-        let display_mode = get_text(state.output_combo);
-        let display_mode = if ["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
-            display_mode
-        } else { "1920x1080".to_owned() };
+        let display_mode = combo_text(state.output_combo);
+        if !["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
+            error_box(state.hwnd, "Не удалось прочитать выбранное разрешение. Выберите значение в списке и повторите запуск.");
+            return;
+        }
         command.env("VICTORY_CONFIG", &config)
             .env("VICTORY_GAME_DIR", game_dir)
             .env("VICTORY_CACHE_DIR", &cache)
@@ -572,6 +627,12 @@ mod app {
             .env("VICTORY_DISPLAY_MODE", &display_mode)
             .env("VICTORY_OUTPUT", &display_mode)
             .env("VICTORY_WINDOW_MAX", &display_mode);
+        // Series S defaults to the title's FidelityFX (upscaler kind 7),
+        // whose console-native passes are not supported by this host path.
+        // Kind 6 keeps the title's own upscaler and avoids entering FSR4.
+        if console == "series-s" {
+            command.env("VICTORY_UPSCALER", "6");
+        }
 
         match command.spawn() {
             Ok(child) => {
@@ -583,7 +644,13 @@ mod app {
                 state.watchdog_pressure_samples = 0;
                 state.watchdog_triggered = false;
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
+                append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
+                append_log(state, if console == "series-s" {
+                    "Апскейлер: native title path (VICTORY_UPSCALER=6), FidelityFX/FSR4 отключён."
+                } else {
+                    "Апскейлер: выбор Series X по умолчанию."
+                });
                 append_log(state, &format!("RAM watchdog: {}", if watchdog_enabled(state) { "включён (3 последовательных критических замера)" } else { "выключен" }));
                 append_log(state, &format!("stdout: {}", stdout_path.display()));
                 append_log(state, &format!("stderr: {}", stderr_path.display()));
