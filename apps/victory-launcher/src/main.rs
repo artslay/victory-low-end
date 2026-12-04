@@ -38,6 +38,10 @@ mod app {
     const ES_AUTOVSCROLL: u32 = 0x0040;
     const ES_READONLY: u32 = 0x0800;
     const CBS_DROPDOWNLIST: u32 = 0x0003;
+    const BS_AUTOCHECKBOX: u32 = 0x0003;
+    const BM_GETCHECK: u32 = 0x00F0;
+    const BM_SETCHECK: u32 = 0x00F1;
+    const BST_CHECKED: isize = 1;
     const WM_CREATE: u32 = 0x0001;
     const WM_DESTROY: u32 = 0x0002;
     const WM_SIZE: u32 = 0x0005;
@@ -70,6 +74,10 @@ mod app {
     const ID_STATUS: u16 = 8;
     const ID_LOG_LABEL: u16 = 9;
     const ID_LOG: u16 = 10;
+    const ID_OUTPUT_LABEL: u16 = 11;
+    const ID_OUTPUT: u16 = 12;
+    const ID_WATCHDOG: u16 = 13;
+    const ID_PRECOMPILE: u16 = 14;
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -187,9 +195,33 @@ mod app {
         fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
     }
 
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32, memory_load: u32, total_phys: u64, avail_phys: u64,
+        total_page_file: u64, avail_page_file: u64, total_virtual: u64,
+        avail_virtual: u64, avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        cb: u32, page_fault_count: u32, peak_working_set_size: usize,
+        working_set_size: usize, quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize, quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize, pagefile_usage: usize,
+        peak_pagefile_usage: usize, private_usage: usize,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Hwnd;
+        fn CloseHandle(handle: Hwnd) -> i32;
+    }
+
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(process: Hwnd, counters: *mut ProcessMemoryCountersEx, size: u32) -> i32;
     }
 
     #[link(name = "comdlg32")]
@@ -202,11 +234,17 @@ mod app {
         instance: Hinstance,
         game_edit: Hwnd,
         console_combo: Hwnd,
+        output_combo: Hwnd,
+        watchdog_check: Hwnd,
         launch_button: Hwnd,
+        precompile_button: Hwnd,
         status: Hwnd,
         log: Hwnd,
         root: PathBuf,
         child: Option<Child>,
+        shader_child: Option<Child>,
+        watchdog_pressure_samples: u8,
+        watchdog_triggered: bool,
     }
 
     fn wide(value: &str) -> Vec<u16> {
@@ -269,6 +307,13 @@ mod app {
         add_combo(state.console_combo, "Series S (8 GB)");
         add_combo(state.console_combo, "Series X");
         unsafe { SendMessageW(state.console_combo, CB_SETCURSEL, 0, 0); }
+        control(state, ID_OUTPUT_LABEL, "STATIC", "Разрешение:", 0, 0);
+        state.output_combo = control(state, ID_OUTPUT, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 0);
+        for mode in ["1280x720", "1664x936", "1920x1080", "2560x1440"] { add_combo(state.output_combo, mode); }
+        unsafe { SendMessageW(state.output_combo, CB_SETCURSEL, 2, 0); }
+        state.watchdog_check = control(state, ID_WATCHDOG, "BUTTON", "RAM watchdog (защита от нехватки памяти)", BS_AUTOCHECKBOX, 0);
+        unsafe { SendMessageW(state.watchdog_check, BM_SETCHECK, BST_CHECKED as usize, 0); }
+        state.precompile_button = control(state, ID_PRECOMPILE, "BUTTON", "Компиляция шейдеров", 0, 0);
         state.launch_button = control(state, ID_LAUNCH, "BUTTON", "Запустить игру", 0, 0);
         state.status = control(state, ID_STATUS, "STATIC", "Готово к запуску", 0, 0);
         control(state, ID_LOG_LABEL, "STATIC", "Журнал запуска:", 0, 0);
@@ -310,10 +355,14 @@ mod app {
         move_control(state, ID_BROWSE, margin + game_width + 8, 81, browse_width, 32);
         move_control(state, ID_CONSOLE_LABEL, margin, 128, 80, 22);
         move_control(state, ID_CONSOLE, margin + 82, 124, 180, 30);
-        move_control(state, ID_LAUNCH, width - margin - 180, 170, 180, 38);
-        move_control(state, ID_STATUS, margin, 177, width - margin * 2 - 200, 26);
-        move_control(state, ID_LOG_LABEL, margin, 218, width - margin * 2, 20);
-        move_control(state, ID_LOG, margin, 241, width - margin * 2, (height - 258).max(80));
+        move_control(state, ID_OUTPUT_LABEL, margin + 285, 128, 82, 22);
+        move_control(state, ID_OUTPUT, margin + 370, 124, 150, 30);
+        move_control(state, ID_WATCHDOG, margin, 168, 270, 24);
+        move_control(state, ID_PRECOMPILE, margin + 285, 162, 190, 36);
+        move_control(state, ID_LAUNCH, width - margin - 180, 162, 180, 36);
+        move_control(state, ID_STATUS, margin, 207, width - margin * 2, 24);
+        move_control(state, ID_LOG_LABEL, margin, 238, width - margin * 2, 20);
+        move_control(state, ID_LOG, margin, 261, width - margin * 2, (height - 278).max(80));
     }
 
     fn find_root(start: &Path) -> PathBuf {
@@ -366,22 +415,119 @@ mod app {
         fs::write(path, contents).map_err(|e| format!("Не удалось записать {}: {e}", path.display()))
     }
 
-    fn combo_index(hwnd: Hwnd) -> usize {
-        unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0).max(0) as usize }
+    fn combo_index(hwnd: Hwnd) -> usize { unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0).max(0) as usize } }
+
+    fn watchdog_enabled(state: &AppState) -> bool {
+        unsafe { SendMessageW(state.watchdog_check, BM_GETCHECK, 0, 0) == BST_CHECKED }
+    }
+
+    fn memory_pressure(pid: u32) -> Option<String> {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut status = MemoryStatusEx {
+            length: size_of::<MemoryStatusEx>() as u32, memory_load: 0,
+            total_phys: 0, avail_phys: 0, total_page_file: 0, avail_page_file: 0,
+            total_virtual: 0, avail_virtual: 0, avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { return None; }
+
+        let mut private_bytes = None;
+        let process = unsafe { OpenProcess(0x1000, 0, pid) };
+        if !process.is_null() {
+            let mut counters: ProcessMemoryCountersEx = unsafe { zeroed() };
+            counters.cb = size_of::<ProcessMemoryCountersEx>() as u32;
+            if unsafe { GetProcessMemoryInfo(process, &mut counters, counters.cb) } != 0 {
+                private_bytes = Some(counters.private_usage as u64);
+            }
+            unsafe { CloseHandle(process); }
+        }
+
+        let mut reasons = Vec::new();
+        if status.avail_phys < 1536 * 1024 * 1024 {
+            reasons.push(format!("свободно RAM {:.2} GiB", status.avail_phys as f64 / GIB as f64));
+        }
+        if status.memory_load >= 95 { reasons.push(format!("занято физической памяти {}%", status.memory_load)); }
+        if status.avail_page_file < 1024 * 1024 * 1024 {
+            reasons.push(format!("свободно commit/pagefile {:.2} GiB", status.avail_page_file as f64 / GIB as f64));
+        }
+        if let Some(bytes) = private_bytes && bytes > 27 * GIB {
+            reasons.push(format!("private bytes процесса {:.2} GiB", bytes as f64 / GIB as f64));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    }
+
+    fn prepare_user_dirs() -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+        let local = local_data_dir()?;
+        let cache = local.join("cache");
+        let data = local.join("data");
+        let logs = local.join("logs");
+        if [&cache, &data, &logs].iter().any(|p| is_inside_repository(p)) {
+            return Err("Каталог пользовательских данных оказался внутри репозитория.".to_owned());
+        }
+        for dir in [&cache, &data, &logs] {
+            fs::create_dir_all(dir).map_err(|e| format!("Не удалось создать {}: {e}", dir.display()))?;
+        }
+        Ok((cache, data, logs, local.join("victory.toml")))
+    }
+
+    fn selected_game(state: &AppState) -> Result<(PathBuf, PathBuf), String> {
+        let input = get_text(state.game_edit);
+        let path = PathBuf::from(input.trim());
+        let path = if path.is_relative() { state.root.join(path) } else { path };
+        if !path.is_file() { return Err("Укажите существующий EXE-файл игры.".to_owned()); }
+        let game = path.canonicalize().unwrap_or(path);
+        if is_inside_repository(&game) {
+            return Err("Игра должна находиться вне исходного репозитория Victory.".to_owned());
+        }
+        let game_dir = game.parent().ok_or_else(|| "Не удалось определить папку игры.".to_owned())?.to_path_buf();
+        Ok((game, game_dir))
+    }
+
+    fn precompile_shaders(state: &mut AppState) {
+        if state.shader_child.is_some() { return; }
+        if state.child.is_some() {
+            error_box(state.hwnd, "Сначала завершите игру: precompile использует тот же shader cache.");
+            return;
+        }
+        let (game, game_dir) = match selected_game(state) { Ok(v) => v, Err(e) => { error_box(state.hwnd, &e); return; } };
+        let runtime = state.root.join("target").join("diag").join("victory.exe");
+        if !runtime.is_file() {
+            error_box(state.hwnd, &format!("Runtime не найден:\n{}\n\nСначала соберите проект.", runtime.display()));
+            return;
+        }
+        let (cache, data, logs, config) = match prepare_user_dirs() { Ok(v) => v, Err(e) => { error_box(state.hwnd, &e); return; } };
+        if let Err(e) = write_config(&config, &game_dir, &cache, &data) { error_box(state.hwnd, &e); return; }
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let log_path = logs.join(format!("shader_precompile_{stamp}.log"));
+        let stdout = match File::create(&log_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", log_path.display())); return; } };
+        let stderr = match stdout.try_clone() { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("Не удалось открыть журнал: {e}")); return; } };
+        let mut command = Command::new(&runtime);
+        command.arg("shaders").arg(&game_dir).arg("--jobs").arg("4")
+            .current_dir(&state.root).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr))
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("VICTORY_CONFIG", &config).env("VICTORY_GAME_DIR", &game_dir)
+            .env("VICTORY_CACHE_DIR", &cache).env("VICTORY_DATA_DIR", &data).env("VICTORY_LOG", "info");
+        match command.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                state.shader_child = Some(child);
+                unsafe { EnableWindow(state.precompile_button, 0); EnableWindow(state.launch_button, 0); }
+                set_text(state.status, &format!("Компиляция шейдеров запущена (PID {pid})"));
+                append_log(state, &format!("Shader precompile: {}", game.display()));
+                append_log(state, &format!("Cache: {}", cache.display()));
+                append_log(state, &format!("Журнал компиляции: {}", log_path.display()));
+            }
+            Err(e) => { error_box(state.hwnd, &format!("Не удалось запустить компиляцию шейдеров: {e}")); append_log(state, &format!("Ошибка shader precompile: {e}")); }
+        }
     }
 
     fn launch_game(state: &mut AppState) {
         if state.child.is_some() { return; }
-        let input = get_text(state.game_edit);
-        let path = PathBuf::from(input.trim());
-        let path = if path.is_relative() { state.root.join(path) } else { path };
-        if !path.is_file() { error_box(state.hwnd, "Укажите существующий EXE-файл игры."); return; }
-        let game = path.canonicalize().unwrap_or(path);
-        if is_inside_repository(&game) {
-            error_box(state.hwnd, "Игра должна находиться вне исходного репозитория Victory.");
+        if state.shader_child.is_some() {
+            error_box(state.hwnd, "Дождитесь завершения компиляции шейдеров перед запуском игры.");
             return;
         }
-        let Some(game_dir) = game.parent() else { error_box(state.hwnd, "Не удалось определить папку игры."); return; };
+        let (game, game_dir) = match selected_game(state) { Ok(v) => v, Err(e) => { error_box(state.hwnd, &e); return; } };
+        let game_dir = game_dir.as_path();
         let build = "diag";
         let console = if combo_index(state.console_combo) == 1 { "series-x" } else { "series-s" };
         let runtime = state.root.join("target").join(build).join("victory.exe");
@@ -389,18 +535,7 @@ mod app {
             error_box(state.hwnd, &format!("Runtime не найден:\n{}\n\nСначала выполните scripts\\build-local.ps1 или scripts\\build-zip.ps1.", runtime.display()));
             return;
         }
-        let local = match local_data_dir() { Ok(p) => p, Err(e) => { error_box(state.hwnd, &e); return; } };
-        let cache = local.join("cache");
-        let data = local.join("data");
-        let logs = local.join("logs");
-        if [&cache, &data, &logs].iter().any(|p| is_inside_repository(p)) {
-            error_box(state.hwnd, "Каталог пользовательских данных оказался внутри репозитория.");
-            return;
-        }
-        for dir in [&cache, &data, &logs] {
-            if let Err(e) = fs::create_dir_all(dir) { error_box(state.hwnd, &format!("Не удалось создать {}: {e}", dir.display())); return; }
-        }
-        let config = local.join("victory.toml");
+        let (cache, data, logs, config) = match prepare_user_dirs() { Ok(v) => v, Err(e) => { error_box(state.hwnd, &e); return; } };
         if let Err(e) = write_config(&config, game_dir, &cache, &data) { error_box(state.hwnd, &e); return; }
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let stdout_path = logs.join(format!("run_{stamp}.log"));
@@ -418,6 +553,10 @@ mod app {
                 command.env_remove(key);
             }
         }
+        let display_mode = get_text(state.output_combo);
+        let display_mode = if ["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
+            display_mode
+        } else { "1920x1080".to_owned() };
         command.env("VICTORY_CONFIG", &config)
             .env("VICTORY_GAME_DIR", game_dir)
             .env("VICTORY_CACHE_DIR", &cache)
@@ -425,8 +564,9 @@ mod app {
             .env("VICTORY_LOG", "info")
             .env("VICTORY_RT_MISS", "1")
             .env("VICTORY_MEMORY_CARD_MB", "512")
-            .env("VICTORY_DISPLAY_MODE", "1920x1080")
-            .env("VICTORY_WINDOW_MAX", "1600x900");
+            .env("VICTORY_COMPILER_GUARD", "1")
+            .env("VICTORY_DISPLAY_MODE", &display_mode)
+            .env("VICTORY_WINDOW_MAX", &display_mode);
 
         match command.spawn() {
             Ok(child) => {
@@ -435,7 +575,11 @@ mod app {
                 unsafe { EnableWindow(state.launch_button, 0); }
                 set_text(state.status, &format!("Runtime запущен (PID {pid})"));
                 append_log(state, &format!("Игра: {}", game.display()));
+                state.watchdog_pressure_samples = 0;
+                state.watchdog_triggered = false;
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
+                append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
+                append_log(state, &format!("RAM watchdog: {}", if watchdog_enabled(state) { "включён (3 последовательных критических замера)" } else { "выключен" }));
                 append_log(state, &format!("stdout: {}", stdout_path.display()));
                 append_log(state, &format!("stderr: {}", stderr_path.display()));
             }
@@ -464,16 +608,60 @@ mod app {
     }
 
     fn poll_child(state: &mut AppState) {
+        if watchdog_enabled(state) && !state.watchdog_triggered {
+            if let Some(pid) = state.child.as_ref().map(Child::id) {
+                if let Some(reason) = memory_pressure(pid) {
+                    state.watchdog_pressure_samples = state.watchdog_pressure_samples.saturating_add(1);
+                    if state.watchdog_pressure_samples >= 3 {
+                        state.watchdog_triggered = true;
+                        append_log(state, &format!("RAM WATCHDOG: критическое давление памяти подтверждено 3 раза: {reason}"));
+                        append_log(state, "RAM WATCHDOG: завершаю runtime, чтобы не допустить системного OOM/зависания Windows.");
+                        set_text(state.status, "RAM watchdog: остановка игры из-за критической нехватки памяти");
+                        if let Some(child) = state.child.as_mut() {
+                            if let Err(e) = child.kill() { append_log(state, &format!("RAM watchdog: не удалось остановить runtime: {e}")); }
+                        }
+                    }
+                } else { state.watchdog_pressure_samples = 0; }
+            } else { state.watchdog_pressure_samples = 0; }
+        } else if !watchdog_enabled(state) { state.watchdog_pressure_samples = 0; }
+
         let result = match state.child.as_mut() {
             Some(child) => match child.try_wait() { Ok(Some(s)) => Some(Ok(s.code().unwrap_or(-1))), Ok(None) => None, Err(e) => Some(Err(e.to_string())) },
             None => None,
         };
         if let Some(result) = result {
             state.child = None;
+            state.watchdog_pressure_samples = 0;
             unsafe { EnableWindow(state.launch_button, 1); }
             match result {
-                Ok(code) => { set_text(state.status, &format!("Runtime завершился (код {code})")); append_log(state, &format!("Код завершения: {code}")); }
+                Ok(code) => {
+                    if state.watchdog_triggered {
+                        append_log(state, "Runtime остановлен RAM watchdog.");
+                        set_text(state.status, "Игра остановлена RAM watchdog");
+                    } else {
+                        set_text(state.status, &format!("Runtime завершился (код {code})"));
+                        append_log(state, &format!("Код завершения: {code}"));
+                    }
+                    state.watchdog_triggered = false;
+                }
                 Err(e) => { set_text(state.status, "Ошибка проверки процесса"); append_log(state, &format!("Ошибка: {e}")); }
+            }
+        }
+
+        let shader_result = match state.shader_child.as_mut() {
+            Some(child) => match child.try_wait() { Ok(Some(s)) => Some(Ok(s.code().unwrap_or(-1))), Ok(None) => None, Err(e) => Some(Err(e.to_string())) },
+            None => None,
+        };
+        if let Some(result) = shader_result {
+            state.shader_child = None;
+            unsafe { EnableWindow(state.precompile_button, 1); EnableWindow(state.launch_button, 1); }
+            match result {
+                Ok(0) => { set_text(state.status, "Компиляция шейдеров завершена"); append_log(state, "Shader precompile завершился успешно."); }
+                Ok(code) => {
+                    set_text(state.status, &format!("Ошибка компиляции шейдеров (код {code})"));
+                    append_log(state, &format!("Shader precompile завершился с кодом {code}. Проверьте shader_precompile_*.log."));
+                }
+                Err(e) => { set_text(state.status, "Ошибка проверки компиляции шейдеров"); append_log(state, &format!("Ошибка ожидания shader precompile: {e}")); }
             }
         }
     }
@@ -490,11 +678,18 @@ mod app {
             WM_CREATE => { state.hwnd = hwnd; build_controls(state); 0 }
             WM_SIZE => { layout(state); 0 }
             WM_COMMAND => {
-                match (w_param & 0xFFFF) as u16 { ID_BROWSE => browse_game(state), ID_LAUNCH => launch_game(state), _ => {} }
+                match (w_param & 0xFFFF) as u16 {
+                    ID_BROWSE => browse_game(state),
+                    ID_LAUNCH => launch_game(state),
+                    ID_PRECOMPILE => precompile_shaders(state),
+                    _ => {}
+                }
                 0
             }
             WM_TIMER => { poll_child(state); 0 }
             WM_DESTROY => {
+                if let Some(child) = state.child.as_mut() { let _ = child.kill(); }
+                if let Some(child) = state.shader_child.as_mut() { let _ = child.kill(); }
                 unsafe { KillTimer(hwnd, 1); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(pointer)); PostQuitMessage(0); }
                 0
             }
@@ -518,12 +713,15 @@ mod app {
         if unsafe { RegisterClassW(&class) } == 0 { error_box(std::ptr::null_mut(), "Не удалось зарегистрировать окно лаунчера."); return; }
         let state = AppState {
             hwnd: std::ptr::null_mut(), instance, game_edit: std::ptr::null_mut(),
-            console_combo: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
-            status: std::ptr::null_mut(), log: std::ptr::null_mut(), root, child: None,
+            console_combo: std::ptr::null_mut(), output_combo: std::ptr::null_mut(),
+            watchdog_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
+            precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
+            log: std::ptr::null_mut(), root, child: None, shader_child: None,
+            watchdog_pressure_samples: 0, watchdog_triggered: false,
         };
         let raw = Box::into_raw(Box::new(state));
         let hwnd = unsafe { CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100, 100, 760, 540, std::ptr::null_mut(), std::ptr::null_mut(), instance, raw as *mut c_void) };
+            100, 100, 800, 590, std::ptr::null_mut(), std::ptr::null_mut(), instance, raw as *mut c_void) };
         if hwnd.is_null() { unsafe { drop(Box::from_raw(raw)); } error_box(std::ptr::null_mut(), "Не удалось создать окно лаунчера."); return; }
         unsafe { ShowWindow(hwnd, SW_SHOWNORMAL); UpdateWindow(hwnd); }
         let mut message: Msg = unsafe { zeroed() };
