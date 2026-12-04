@@ -1,7 +1,9 @@
 //! Diagnostics: where the submission copies of title memory go (which
 //! ranges, how often, of what memory) and what limits their rate, logged
 //! with the frame-rate line. `VICTORY_COPY_MODE=plain` copies without the
-//! mapped-page guard, `none` skips the copies (both for timing only).
+//! mapped-page guard, `none` skips the copies (both for timing only). Set
+//! `VICTORY_MEMORY_CATEGORIES=1` for one extra periodic line that gathers the
+//! memory categories already counted here into one approximation.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -129,11 +131,6 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
-    /// The title's barrier group calls by what they say of unordered
-    /// access: one ends, one only begins, none named.
-    GroupsEndWrites,
-    GroupsBeginWrites,
-    GroupsOther,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -219,49 +216,59 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
-/// Beside [`COMMANDS_BY_WORK`], by the same key: the groups of the commands
-/// whose note gives them (`dispatch XxYxZ`, `mesh X`), and the longest one's.
-/// A pipeline's time alone did not say whether a dispatch was slow for its
-/// size: `InstanceCullingCS_Tree_BatchCull` took 2-7 ms a dispatch in the
-/// prison, and the only frames listed (`VICTORY_CAPTURE_WORLD`) were the
-/// opening's, where it ran 2-36 groups for 0.02-0.05 ms.
-static GROUPS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+/// What a list of a submission is, for a timing run's sums by list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Timed {
+    /// A run's prelude: refreshes of the copies its commands read.
+    Prelude,
+    /// The title's list, the run of that place in the submission.
+    Title(usize),
+    /// Ours in front of the lists, the steps done on the card.
+    Steps,
+    /// The compare of copies in the card's memory, behind the lists.
+    Compare,
+    /// Another of ours (the timeline's stamps).
+    Other,
+}
+
+impl Timed {
+    fn index(self) -> usize {
+        match self {
+            Timed::Prelude => 0,
+            Timed::Title(_) => 1,
+            Timed::Steps => 2,
+            Timed::Compare => 3,
+            Timed::Other => 4,
+        }
+    }
+}
+
+/// With `VICTORY_GPU_TIMING`, per kind of list ([`Timed`]): lists, their
+/// microseconds from sending to the card's signal, and the microseconds of
+/// the commands noted in them; then the least time of any list (what a
+/// submission of nothing costs, about).
+static LISTS_TIMED: Mutex<([[u64; 3]; 5], u64)> = Mutex::new(([[0; 3]; 5], u64::MAX));
+
+/// A list of kind `kind` took `wall` microseconds from its sending to the
+/// card's signal, `noted` of them in its noted commands (timing run).
+pub(crate) fn list_took(kind: Timed, wall: u64, noted: u64) {
+    let mut t = LISTS_TIMED.lock().unwrap_or_else(|e| e.into_inner());
+    let e = &mut t.0[kind.index()];
+    e[0] += 1;
+    e[1] += wall;
+    e[2] += noted;
+    t.1 = t.1.min(wall);
+}
 
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
     let us = (ms * 1e3) as u64;
-    let key = command_key(op);
-    let longest = {
-        let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let e = by.get_or_insert_with(HashMap::new).entry(key.clone()).or_insert((0, 0, 0));
-        e.0 += 1;
-        e.1 += us;
-        let longest = us >= e.2;
-        e.2 = e.2.max(us);
-        longest
-    };
-    if let Some(groups) = command_groups(op) {
-        let mut by = GROUPS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let e = by.get_or_insert_with(HashMap::new).entry(key).or_insert((0, 0, 0));
-        e.0 += 1;
-        e.1 += groups;
-        if longest {
-            e.2 = groups;
-        }
-    }
-}
-
-/// The groups a command's note says it runs: `dispatch XxYxZ` (X·Y·Z) or
-/// `mesh X`; none for the others (an indirect command's count is on the
-/// card).
-fn command_groups(op: &str) -> Option<u64> {
-    let mut words = op.split(' ');
-    let size = match words.next()? {
-        "dispatch" | "mesh" => words.next()?,
-        _ => return None,
-    };
-    size.split('x').map(|n| n.parse::<u64>().ok()).product()
+    let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
+    e.0 += 1;
+    e.1 += us;
+    e.2 = e.2.max(us);
 }
 
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
@@ -301,16 +308,6 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     if us > longest.0 {
         *longest = (us, text);
     }
-}
-
-/// The barriers of the title's groups by `(kind, [sync before, sync after,
-/// access before, access after])`, counted.
-static GROUP_BARRIERS: Mutex<Option<HashMap<(u32, [u32; 4]), u64>>> = Mutex::new(None);
-
-/// A barrier of one of the title's groups.
-pub(crate) fn group_barrier(kind: u32, values: [u32; 4]) {
-    let mut seen = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
-    *seen.get_or_insert_with(HashMap::new).entry((kind, values)).or_default() += 1;
 }
 
 /// Whether an experiment on barriers is on (`VICTORY_BARRIER_TEST`): bit 0
@@ -368,6 +365,20 @@ static OWN: [Bank<8>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; 8]) }
 /// released by another leaves one set below zero: the sum is right).
 fn owned(i: usize) -> u64 {
     OWN.iter().fold(0u64, |sum, b| sum.wrapping_add(b.0[i].load(Relaxed)))
+}
+
+/// Formats already-collected byte counts for the optional category line.
+/// Values are not summed here: several categories overlap, so only the
+/// individual numbers are meaningful.
+fn category_text(fields: &[(&str, u64)]) -> String {
+    let mut out = String::new();
+    for (name, bytes) in fields {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("{name} {:.0} MB", *bytes as f64 / (1 << 20) as f64));
+    }
+    out
 }
 
 /// The class of [`OWN`] a block of `size` bytes counts in.
@@ -496,23 +507,22 @@ mod command_tests {
         assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
         assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
     }
-
-    /// Dispatches and mesh draws name their groups; other commands do not.
-    #[test]
-    fn commands_give_their_groups() {
-        use super::command_groups;
-        assert_eq!(command_groups("dispatch 3x1x1 [compute 55679a0547649d0b] | 55679a0547649d0b: u4=0xa00000"), Some(3));
-        assert_eq!(command_groups("dispatch 40x22x2 [compute 24f989b98dcb03f0]"), Some(1760));
-        assert_eq!(command_groups("mesh 86 [mesh f0c7efd2aceb2aaa, pixel 7d85c9cab3c80721]"), Some(86));
-        assert_eq!(command_groups("indirect kind 10 max 1 at 0xd9358fce0 [mesh 0750cb2d975c7563]"), None);
-        assert_eq!(command_groups("alias copy of 0x26f66aca780 into 0x26fbdc93890"), None);
-    }
 }
 
 #[cfg(test)]
 mod own_tests {
-    use super::{block_class, owned};
+    use super::{block_class, category_text, owned};
     use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn the_category_line_formats_megabytes() {
+        let fields = [("first", 1u64 << 20), ("zero", 0), ("last", 5u64 << 20)];
+        assert_eq!(
+            category_text(&fields),
+            "first 1 MB, zero 0 MB, last 5 MB"
+        );
+        assert_eq!(fields[0].0, "first");
+    }
 
     #[test]
     fn blocks_count_in_their_size_class() {
@@ -584,12 +594,28 @@ fn system_memory() -> (u64, u64) {
     (m.ullAvailPhys, m.ullAvailPageFile)
 }
 
-/// Whether the address space is walked for the memory map line
-/// ([`log_memory_map`]). On by default (this module is in diagnostics
-/// builds only); `VICTORY_MEMORY_MAP=0` leaves the walk out.
-fn memory_map() -> bool {
+/// Every how many memory lines (one each 5 s) the address space is walked
+/// for the memory map line ([`log_memory_map`]): `VICTORY_MEMORY_MAP=<n>`,
+/// 60 if unset (about every 5 minutes; 6 before), `0` leaves the walk out.
+/// (This module is in diagnostics builds only.)
+///
+/// The walk asks Windows about every region, 250,000 of them in a street
+/// (0.9 s), and its questions hold the process's memory map: the submitting
+/// thread's write-watch askings and the title's faults wait meanwhile (run
+/// lane2-0: two askings of 11 and 13 ms, each ending with one of the walk's
+/// questions).
+fn memory_map() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| match std::env::var("VICTORY_MEMORY_MAP") {
+        Ok(v) => v.trim().parse().unwrap_or(60),
+        Err(_) => 60,
+    })
+}
+
+/// Whether to print the optional one-line category summary. Off by default.
+fn memory_categories() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MEMORY_CATEGORIES"))
 }
 
 /// Asks which of the pages in `asked` (address, answer) are in physical
@@ -786,6 +812,7 @@ fn log_memory() {
     let (free, left) = system_memory();
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
+    let pool = crate::pool::memory();
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
     let windows = crate::shadow::windows();
@@ -804,7 +831,8 @@ fn log_memory() {
     // sixth line; and what the shader table and the pipeline library keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
+    let every = memory_map();
+    if every > 0 && LINES.fetch_add(1, Relaxed) % every == every - 1 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
             log_memory_map();
             WALKING.store(false, Relaxed);
@@ -849,7 +877,7 @@ fn log_memory() {
         mb(card[3]),
     );
     {
-        let [textures, staging] = crate::pool::memory();
+        let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
     let targets = crate::resource::targets_census();
@@ -990,6 +1018,51 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    if memory_categories() {
+        let fields: &[(&str, u64)] = &[
+            ("working set", working),
+            ("private total", private),
+            ("free physical", free),
+            ("commit headroom", left),
+            ("host lists alive", alive[0]),
+            ("lists never reset", lists[3]),
+            ("list scratch live", alive[2]),
+            ("list scratch spare", alive[4]),
+            ("list other uploads", alive[7]),
+            ("private growth making lists", lists[2]),
+            ("title window copies", copies[1]),
+            ("window pages copied", window[0]),
+            ("window held by lists", window[4]),
+            ("window without a length", window[6]),
+            ("texture host copies", census[1]),
+            ("texture title-fill copies", census[5]),
+            ("texture pool", pool[0] << 20),
+            ("staging pool", pool[1] << 20),
+            ("live texture staging", staged[1]),
+            ("descriptor views", views[2]),
+            ("shader containers", kept[1]),
+            ("translations", kept[3]),
+            ("pipeline library file", kept[4]),
+            ("our rust heap", own[..4].iter().sum()),
+            ("made upload buffers so far", made[1]),
+            ("made shared buffers so far", made[3]),
+            ("made card buffers so far", made[5]),
+        ];
+        tracing::info!(
+            "memory by category (VICTORY_MEMORY_CATEGORIES=1, approximate and overlapping, not a sum): {}",
+            category_text(fields)
+        );
+        let counts = crate::host::ALLOCATOR_COUNTS.each_ref().map(|c| c.load(Relaxed));
+        let (shared, free) = crate::host::pooled_allocators();
+        tracing::info!(
+            "command allocators: {} made for host lists and preludes; shared (VICTORY_ALLOCATOR_POOL=0 turns it off): {} of them, {} free now, {} resets for reuse and {} lists recorded after another without one so far",
+            counts[0],
+            shared,
+            free,
+            counts[1],
+            counts[2],
+        );
+    }
 }
 
 /// Microseconds since the first call.
@@ -1368,6 +1441,39 @@ pub(crate) fn log(frames: f64) {
             what.chars().take(700).collect::<String>()
         );
     }
+    // The lists of a timing run by kind: the title's, what of their time
+    // their commands account for, and ours.
+    let (timed, least) = std::mem::replace(&mut *LISTS_TIMED.lock().unwrap_or_else(|e| e.into_inner()), ([[0; 3]; 5], u64::MAX));
+    if timed.iter().any(|t| t[0] > 0) {
+        let per = |us: u64| us as f64 / 1e3 / frames;
+        let n = |c: u64| c as f64 / frames;
+        let all: u64 = timed.iter().map(|t| t[1]).sum();
+        let lists: u64 = timed.iter().map(|t| t[0]).sum();
+        let [prelude, title, steps, compare, other] = timed;
+        tracing::info!(
+            "  the card's time by list (timing run), per frame, from sending to the signal: {:.1} ms in {:.0} lists; the \
+             title's {:.1} ms in {:.0} (their noted commands {:.1}, the rest {:.1}: what of ours is recorded among them, \
+             barriers, and the sending); preludes {:.1} ms in {:.0} (refreshes of copies); steps on the card {:.1} ms in \
+             {:.0}; compares of copies in the card's memory {:.1} ms in {:.0}; others of ours {:.1} ms in {:.0}; the least \
+             a list took {:.0} us ({:.1} ms a frame at that for every list)",
+            per(all),
+            n(lists),
+            per(title[1]),
+            n(title[0]),
+            per(title[2]),
+            per(title[1].saturating_sub(title[2])),
+            per(prelude[1]),
+            n(prelude[0]),
+            per(steps[1]),
+            n(steps[0]),
+            per(compare[1]),
+            n(compare[0]),
+            per(other[1]),
+            n(other[0]),
+            if least == u64::MAX { 0 } else { least },
+            if least == u64::MAX { 0.0 } else { per(least * lists) },
+        );
+    }
     let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
@@ -1395,19 +1501,9 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    let mut groups = GROUPS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     for (what, (n, us, longest)) in by.into_iter().take(40) {
-        // The groups after the line's usual text, which scripts read up to the pipeline.
-        let sizes = match groups.remove(&what) {
-            Some((counted, sum, of_longest)) if counted > 0 => format!(
-                "; {:.1} groups a command, {:.2} us a group, the longest {of_longest} groups",
-                sum as f64 / counted as f64,
-                us as f64 / sum.max(1) as f64
-            ),
-            _ => String::new(),
-        };
         tracing::info!(
-            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}{sizes}",
+            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
             longest as f64 / 1e3
@@ -1422,23 +1518,6 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
-    tracing::info!(
-        "  the title's barrier group calls, per frame: {:.0} end an unordered access, {:.0} only begin one, \
-         {:.0} name none",
-        c[C::GroupsEndWrites as usize],
-        c[C::GroupsBeginWrites as usize],
-        c[C::GroupsOther as usize]
-    );
-    let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
-    barriers.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    for ((kind, [sync_before, sync_after, before, after]), n) in barriers.into_iter().take(24) {
-        tracing::info!(
-            "  barriers in groups: {:.1} a frame of kind {kind} (0 global, 1 texture, 2 buffer), sync \
-             {sync_before:#x} -> {sync_after:#x}, access {before:#x} -> {after:#x}",
-            n as f64 / frames
-        );
-    }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1480,16 +1559,28 @@ pub(crate) fn log(frames: f64) {
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
     log_memory();
+    #[cfg(feature = "diagnostics")]
+    crate::watch::alone_line(frames);
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
+    // The kind of memory of each range, asked once per address: a question
+    // walks the page tables to the end of the pages alike, up to 10 ms in
+    // the title's heaps, and holds the memory map meanwhile (run lane2-0:
+    // 10 ms on the submitting thread, when this ran there). A line may name
+    // the kind an address had when first seen.
+    static KINDS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-        let kind = info.Type;
+        let known = KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&src).copied();
+        let kind = known.unwrap_or_else(|| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+            KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(src, info.Type);
+            info.Type
+        });
         tracing::info!(
             "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,
