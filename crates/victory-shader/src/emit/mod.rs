@@ -148,6 +148,19 @@ pub fn rt_miss() -> bool {
     *MISS.get_or_init(|| std::env::var_os("VICTORY_RT_MISS").is_some_and(|value| value == "1"))
 }
 
+/// Whether the user explicitly wants shadow rays to miss too.
+pub fn shadow_rays_lit() -> bool {
+    static LIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LIT.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|value| value == "1")
+    })
+}
+
+/// The normal RT-miss mode preserves the title's local-light shadows.
+pub fn occludes_shadow_rays() -> bool {
+    rt_miss() && !shadow_rays_lit()
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
@@ -498,15 +511,26 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+    let occlusion = lower::intersect::occlusion_program(container) && occludes_shadow_rays();
+    lower::intersect::OCCLUSION.with(|enabled| {
+        let previous = enabled.replace(occlusion);
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                lower::intersect::OCCLUSION.set(self.0);
+            }
         }
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-            lower::with_mask_ops_on_numbers(|| translate_plain(container))
+        let _restore = Restore(previous);
+        match translate_plain(container) {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+                lower::with_first_half_pairs(|| translate_plain(container))
+            }
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+                lower::with_mask_ops_on_numbers(|| translate_plain(container))
+            }
+            other => other,
         }
-        other => other,
-    }
+    })
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
