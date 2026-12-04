@@ -58,6 +58,10 @@ mod app {
     const CB_SETCURSEL: u32 = 0x014E;
     const WM_SETFONT: u32 = 0x0030;
     const DEFAULT_GUI_FONT: i32 = 17;
+    const PBS_MARQUEE: u32 = 0x0008;
+    const PBM_SETMARQUEE: u32 = 0x040A;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
     const EM_SETSEL: u32 = 0x00B1;
     const EM_REPLACESEL: u32 = 0x00C2;
     const EM_SCROLLCARET: u32 = 0x00B7;
@@ -83,6 +87,7 @@ mod app {
     const ID_OUTPUT: u16 = 12;
     const ID_WATCHDOG: u16 = 13;
     const ID_PRECOMPILE: u16 = 14;
+    const ID_PROGRESS: u16 = 15;
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -234,6 +239,11 @@ mod app {
         fn GetStockObject(object: i32) -> *mut c_void;
     }
 
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn InitCommonControls();
+    }
+
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(dialog: *mut OpenFileNameW) -> i32;
@@ -249,6 +259,7 @@ mod app {
         launch_button: Hwnd,
         precompile_button: Hwnd,
         status: Hwnd,
+        progress: Hwnd,
         log: Hwnd,
         root: PathBuf,
         child: Option<Child>,
@@ -355,7 +366,31 @@ mod app {
             state.shader_log_pending.extend_from_slice(&pending[start..]);
         }
         for line in lines {
-            append_log(state, &strip_ansi(&line));
+            let line = strip_ansi(&line);
+            if let Some(count) = line
+                .split_once(" shaders in the cache")
+                .and_then(|(count, _)| count.trim().parse::<usize>().ok())
+            {
+                set_text(state.status, &format!("Компиляция шейдеров: обработано {count}"));
+            }
+            append_log(state, &line);
+        }
+    }
+
+    fn set_shader_progress(state: &AppState, active: bool) {
+        if state.progress.is_null() {
+            return;
+        }
+        unsafe {
+            if active {
+                // A marquee is an indeterminate activity indicator: shader
+                // discovery and de-duplication do not expose a total count.
+                SendMessageW(state.progress, PBM_SETMARQUEE, 1, 30);
+                ShowWindow(state.progress, SW_SHOW);
+            } else {
+                SendMessageW(state.progress, PBM_SETMARQUEE, 0, 0);
+                ShowWindow(state.progress, SW_HIDE);
+            }
         }
     }
 
@@ -420,6 +455,10 @@ mod app {
         state.precompile_button = control(state, ID_PRECOMPILE, "BUTTON", "Компиляция шейдеров", 0, 0);
         state.launch_button = control(state, ID_LAUNCH, "BUTTON", "Запустить игру", 0, 0);
         state.status = control(state, ID_STATUS, "STATIC", "Готово к запуску", 0, 0);
+        state.progress = control(
+            state, ID_PROGRESS, "msctls_progress32", "", PBS_MARQUEE, 0,
+        );
+        unsafe { ShowWindow(state.progress, SW_HIDE); }
         control(state, ID_LOG_LABEL, "STATIC", "Журнал запуска:", 0, 0);
         state.log = control(state, ID_LOG, "EDIT", "", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE);
         unsafe { SendMessageW(state.log, EM_SETLIMITTEXT, 1_000_000, 0); }
@@ -468,8 +507,9 @@ mod app {
         move_control(state, ID_PRECOMPILE, margin + 320, 162, 190, 36);
         move_control(state, ID_LAUNCH, width - margin - 180, 162, 180, 36);
         move_control(state, ID_STATUS, margin, 207, width - margin * 2, 24);
-        move_control(state, ID_LOG_LABEL, margin, 238, width - margin * 2, 20);
-        move_control(state, ID_LOG, margin, 261, width - margin * 2, (height - 278).max(80));
+        move_control(state, ID_PROGRESS, margin, 234, width - margin * 2, 12);
+        move_control(state, ID_LOG_LABEL, margin, 253, width - margin * 2, 20);
+        move_control(state, ID_LOG, margin, 276, width - margin * 2, (height - 293).max(64));
     }
 
     fn find_root(start: &Path) -> PathBuf {
@@ -651,6 +691,7 @@ mod app {
                 let pid = child.id();
                 state.shader_child = Some(child);
                 state.shader_log_reader = Some(log_reader);
+                set_shader_progress(state, true);
                 state.shader_log_pending.clear();
                 unsafe { EnableWindow(state.precompile_button, 0); EnableWindow(state.launch_button, 0); }
                 set_text(state.status, &format!("Компиляция шейдеров запущена (PID {pid})"));
@@ -814,6 +855,7 @@ mod app {
             None => None,
         };
         if let Some(result) = shader_result {
+            set_shader_progress(state, false);
             // The process has exited and closed its output handles; drain the
             // final bytes before releasing the reader and reporting the exit.
             poll_shader_output(state, true);
@@ -869,6 +911,7 @@ mod app {
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
         let class_name = wide("VIctoryLowEndLauncherWindow");
         let title = wide("VICTORY LOW-END");
+        unsafe { InitCommonControls(); }
         let cursor = unsafe { LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16) };
         let class = WndClassW {
             style: 0, wnd_proc: Some(window_proc), cls_extra: 0, wnd_extra: 0,
@@ -881,7 +924,8 @@ mod app {
             console_combo: std::ptr::null_mut(), output_combo: std::ptr::null_mut(),
             watchdog_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
-            log: std::ptr::null_mut(), root, child: None, shader_child: None,
+            progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
+            root, child: None, shader_child: None,
             shader_log_reader: None, shader_log_pending: Vec::new(),
             watchdog_pressure_samples: 0, watchdog_triggered: false,
         };
