@@ -662,8 +662,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.text_sep(val_x, 89, 1, vram_col, &trunc(&vram_line, max_chars));
 
     let vram_detail = format!(
-        "RT {:.1} | TX {:.1} | BF {:.1} | O {:.1}",
-        s.vram_rt_gb, s.vram_tex_gb, s.vram_buf_gb, s.vram_oth_gb
+        "RT {:.1} TX {:.1} BF {:.1} BVH {:.1} O {:.1}",
+        s.vram_rt_gb, s.vram_tex_gb, s.vram_buf_gb, s.vram_bvh_gb, s.vram_oth_gb
     );
     c.text_sep(8, 100, 1, MUTED, &trunc(&vram_detail, 44));
 
@@ -690,8 +690,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 
     c.text(8, 134, 1, LABEL, "RAM");
     let ram_line = format!(
-        "{:.1}/{:.1}G | APP {:.1}G",
-        s.sys_ram_used_gb, s.sys_ram_total_gb, s.proc_ram_gb
+        "SYS {:.1}/{:.1} APP {:.1} CMT {:.1}G",
+        s.sys_ram_used_gb, s.sys_ram_total_gb, s.proc_ram_gb, s.sys_commit_gb
     );
     c.text_sep(val_x, 134, 1, WHITE, &trunc(&ram_line, max_chars));
 
