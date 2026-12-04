@@ -103,7 +103,11 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    if BYTES.load(Relaxed) >= MOST
+    // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
+    // none while commit is short.)
+    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    if !crate::residency::allow_staging_growth(false)
+        || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -152,7 +156,9 @@ pub(crate) fn listed(copy: &HostTexture) {
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        way = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitTex, || {
+            LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0
+        });
     }
 }
 
@@ -177,7 +183,12 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = std::env::var("VICTORY_UPLOAD_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(2)
+                .clamp(1, 8);
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -297,6 +308,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         LANDED.notify_all();
     }
     for job in &jobs {
+        job.copy.mark_uploaded_now();
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
