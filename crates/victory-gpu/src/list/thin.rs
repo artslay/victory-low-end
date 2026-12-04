@@ -28,7 +28,7 @@
 //! not run any further.
 
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -39,6 +39,15 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
+
+/// A call into a host library at this exact position in the title's stream.
+type ExternalWork = Box<dyn FnOnce(&crate::host::HostList) + Send + 'static>;
+static EXTERNAL_ID: AtomicU64 = AtomicU64::new(1);
+static EXTERNAL_WORK: OnceLock<Mutex<HashMap<u64, ExternalWork>>> = OnceLock::new();
+
+fn external_work() -> &'static Mutex<HashMap<u64, ExternalWork>> {
+    EXTERNAL_WORK.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -66,6 +75,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// External callbacks still in the front buffer (handed to the worker at hand_over).
+    external_pending: Vec<u64>,
 }
 
 impl Drop for Front {
@@ -82,6 +93,9 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+        }
+        for id in self.external_pending.drain(..) {
+            external_work().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
         self.words.clear();
     }
@@ -137,6 +151,9 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        // The worker now owns callbacks encoded in this chunk; it drops them
+        // itself if this recording is abandoned before the chunk is run.
+        self.external_pending.clear();
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -413,6 +430,37 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     (inner.back != 0).then_some(inner.back as This)
 }
 
+/// Records an external host-library callback at this list position.
+///
+/// When this is a title's thin list, the callback is encoded as a stream
+/// operation and run by the translating worker. A host list is handled now.
+pub(crate) fn external(this: This, work: ExternalWork) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    if super::host_list(this).is_some() {
+        let mut recorded = false;
+        super::with_state(this, |host, state| {
+            work(host);
+            state.external_compute();
+            recorded = true;
+        });
+        return recorded;
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return false;
+    }
+    let id = EXTERNAL_ID.fetch_add(1, Relaxed);
+    if id == 0 {
+        return false;
+    }
+    external_work().lock().unwrap_or_else(|e| e.into_inner()).insert(id, work);
+    front.external_pending.push(id);
+    front.put(EXTERNAL, &[id]);
+    true
+}
+
 /// An argument as a word.
 trait Word: Copy {
     fn word(self) -> u64;
@@ -516,6 +564,7 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const EXTERNAL: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -758,6 +807,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            continue;
+        }
+        if op == EXTERNAL {
+            let id = w.first().copied().unwrap_or(0);
+            let work = external_work().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            if !skip {
+                if let Some(work) = work {
+                    super::with_state(list, |host, state| {
+                        work(host);
+                        state.external_compute();
+                    });
+                }
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
