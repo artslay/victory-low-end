@@ -62,8 +62,23 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether this placed copy stages its source via CPU upload memory.
+    pub(super) fn reads_cpu(&self) -> bool {
+        self.from.is_some()
+    }
+
+    /// Whether the copy's bytes are the title's own although flights in the air
+    /// (`written`) may write them (`super::placed_is_titles`).
+    pub(super) fn titles(&self, written: &[(usize, usize)]) -> bool {
+        super::placed_is_titles(self.dst, self.len, touches(written, self.dst, self.dst + self.len))
+            && (!touches(written, self.src, self.src + self.len) || super::fill_is_titles(self.src, self.len))
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
+        if self.titles(written) {
+            return Waits::No;
+        }
         let source = touches(written, self.src, self.src + self.len);
         if source && self.from.is_some() {
             return Waits::Yes;
@@ -75,11 +90,11 @@ impl Placed {
     }
 
     /// At submission, in the order of the steps: the list's upload memory
-    /// takes the source's bytes and, if `free` (no flight in the air may write
-    /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+    /// takes the source's bytes and, if `free` or `titles`, title memory at
+    /// the destination does. Gives the bytes if it took them and the
+    /// destination's reference is to take them too (`free` alone).
+    pub(super) fn prepare(&self, free: bool, titles: bool) -> Option<Vec<u8>> {
+        if !free && !titles && self.from.is_none() {
             return None;
         }
         let mut bytes = vec![0u8; self.len];
@@ -89,11 +104,14 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free {
+        if !free && !titles {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
+        if !free {
+            return None;
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
@@ -109,23 +127,142 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
-    join_ranges(&mut ranges, []);
+/// Whether a step of `runs` reads on the CPU what one of their copies at its
+/// place, ahead of it, waits for its readers ([`Waits::ForReaders`]) with. (A
+/// reader ahead of the copy wants what was there before it, and the steps are
+/// done in this order: `VICTORY_PLACED_READERS=0` counts those as well, as
+/// before.)
+pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let waits = |p: &Placed| matches!(p.waits(written), Waits::ForReaders);
+    if all {
+        for list in runs {
+            let steps = &list.deferred().copies;
+            let placed = steps.iter().filter_map(|s| if let Step::Placed(p) = s { Some(p) } else { None });
+            let placed: Vec<_> = placed.filter(|p| waits(p)).map(|p| (p.dst, p.dst + p.len)).collect();
+            join_ranges(&mut ranges, placed);
+        }
+    }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
-            Step::Texture(staging) => {
-                let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
+        list.deferred().copies.iter().any(|step| {
+            // What reads, by kind ([`READERS`]).
+            let (read, kind) = match step {
+                Step::Placed(p) => {
+                    let read = p.from.is_some() && touches(&ranges, p.src, p.src + p.len);
+                    if !all && waits(p) {
+                        join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
+                    }
+                    (read, 0)
+                }
+                _ if ranges.is_empty() => (false, 0),
+                &Step::Copy(_, src, len) => (touches(&ranges, src, src + len), 1),
+                &Step::Fill(_, src, len, _) => (touches(&ranges, src, src + len), 2),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    (touches(&ranges, at, at + len), 3)
+                }
+                Step::Host(_, (from, to)) => (touches(&ranges, *from, *to), 4),
+                _ => (false, 0),
+            };
+            #[cfg(feature = "diagnostics")]
+            if read {
+                READERS[kind].fetch_add(1, Ordering::Relaxed);
             }
-            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
+            let _ = kind;
+            read
         })
     })
 }
+
+/// `VICTORY_PLACED_CUT=1` (off by default): where a list reads on the CPU
+/// what a copy at its place in an earlier list of the submission writes
+/// ([`read_by`]), the submission is cut in front of it, instead of waiting
+/// for every flight; what reads the copy's bytes behind the cut is a read of
+/// a flight's writes like any other, done on the card where it can be.
+pub(super) fn cut_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_CUT").is_some_and(|v| v == "1"))
+}
+
+/// Before which of `runs` the submission is cut ([`cut_on`]): the first list
+/// that reads what a waiting copy of an earlier one writes, if no list reads
+/// what a copy of its own writes ahead of it.
+pub(super) fn cut_before_reader(runs: &[&HostList], written: &[(usize, usize)]) -> Option<usize> {
+    if !cut_on() {
+        return None;
+    }
+    let mut earlier: Vec<(usize, usize)> = Vec::new();
+    for (i, list) in runs.iter().enumerate() {
+        let mut own: Vec<(usize, usize)> = Vec::new();
+        for step in &list.deferred().copies {
+            let (at, len) = match step {
+                Step::Placed(p) => {
+                    if p.from.is_some() && touches(&earlier, p.src, p.src + p.len) {
+                        return Some(i);
+                    }
+                    if p.from.is_some() && touches(&own, p.src, p.src + p.len) {
+                        return None;
+                    }
+                    if matches!(p.waits(written), Waits::ForReaders) {
+                        join_ranges(&mut own, [(p.dst, p.dst + p.len)]);
+                    }
+                    continue;
+                }
+                &Step::Copy(_, src, len) => (src, len),
+                &Step::Fill(_, src, len, _) => (src, len),
+                Step::Texture(staging) => staging.memory(),
+                &Step::Host(_, (from, to)) if from < to => (from, to - from),
+                _ => continue,
+            };
+            if touches(&earlier, at, at + len) {
+                return Some(i);
+            }
+            if touches(&own, at, at + len) {
+                return None;
+            }
+        }
+        join_ranges(&mut earlier, own);
+    }
+    None
+}
+
+/// Destinations of copies at their place that were left to the landing in
+/// the last frames, and the frame: what lies there is the card's, not the
+/// title's ([`super::fill_is_titles`]). Frames, not flights: a flight is
+/// landed at the latest a few frames on.
+static LEFT: std::sync::RwLock<Vec<(usize, usize, u64)>> = std::sync::RwLock::new(Vec::new());
+
+/// The copy to `[dst, dst + len)` is left to the landing.
+pub(super) fn left_to_landing(dst: usize, len: usize) {
+    if !cut_on() {
+        return;
+    }
+    let now = crate::frame::current();
+    let mut left = LEFT.write().unwrap_or_else(|e| e.into_inner());
+    left.retain(|&(.., frame)| frame + 8 >= now);
+    match left.iter_mut().find(|l| l.0 == dst && l.1 == dst + len) {
+        Some(l) => l.2 = now,
+        None => left.push((dst, dst + len, now)),
+    }
+}
+
+/// Whether some of `[at, at + len)` was left to the landing of late.
+pub(super) fn left_lately(at: usize, len: usize) -> bool {
+    if !cut_on() {
+        return false;
+    }
+    let now = crate::frame::current();
+    let left = LEFT.read().unwrap_or_else(|e| e.into_inner());
+    left.iter().any(|&(from, to, frame)| frame + 8 >= now && at < to && from < at + len)
+}
+
+/// Diagnostics: the steps found reading what a copy at its place writes
+/// ([`read_by`]) since the last frame line: another such copy, a buffer copy,
+/// a fill, a texture, a step of ours.
+#[cfg(feature = "diagnostics")]
+pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Everything recorded so far is done, and seen, before what follows.
 ///
@@ -230,7 +367,14 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        if crate::toggled!("VICTORY_COPY_DEST_FIX") {
+                            self.list.ResourceBarrier(&[
+                                transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                            ]);
+                        } else {
+                            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        }
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -244,7 +388,16 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe {
+            if crate::toggled!("VICTORY_COPY_DEST_FIX") {
+                self.list.ResourceBarrier(&[transition(
+                    &to.buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            wait_for_all(host, &self.list);
+        }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -257,6 +410,7 @@ impl HostList {
             from: scratch.map(|s| s.2 as usize),
         }));
         deferred.title_written();
+        self.title_written_epoch();
         self.changed_something();
         true
     }
@@ -294,6 +448,105 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::{Placed, Waits};
+    use crate::host::placed_is_titles_rule;
+    use crate::shadow::Shadow;
+
+    fn placed(dst: usize, src: usize, len: usize, from: Option<usize>, backing: &mut [u8]) -> Placed {
+        Placed {
+            dst,
+            src,
+            len,
+            shadow: Shadow::unbacked(dst as u64, backing.as_mut_ptr(), len as u64, false),
+            from,
+        }
+    }
+
+    #[test]
+    fn the_placed_title_rule() {
+        assert!(placed_is_titles_rule(16, false, || true, || panic!("the write history is not asked")));
+        for (len, declared, undeclared, landed, want) in [
+            (16, false, true, true, true),
+            (16, false, false, true, false),
+            (16, false, false, false, true),
+            (16, true, true, true, false),
+            (16, true, false, false, true),
+            (64 << 10, false, true, true, true),
+            ((64 << 10) + 1, false, true, false, false),
+        ] {
+            assert_eq!(
+                placed_is_titles_rule(len, declared, || undeclared, || landed),
+                want,
+                "len {len}, declared {declared}, undeclared {undeclared}, landed {landed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_placed_copy_waits_for_its_source_or_readers() {
+        let len = (64 << 10) + 1;
+        let (dst, src) = (0x2000_0000usize, 0x1000_0000usize);
+        let mut backing = vec![0; len];
+        let copy = placed(dst, src, len, Some(1), &mut backing);
+        assert!(matches!(copy.waits(&[]), Waits::No));
+        assert!(matches!(copy.waits(&[(src, src + len)]), Waits::Yes));
+        assert!(matches!(copy.waits(&[(dst, dst + len)]), Waits::ForReaders));
+        let copy = placed(dst, src, len, None, &mut backing);
+        assert!(matches!(copy.waits(&[(src, src + len)]), Waits::ForReaders));
+    }
+
+    #[test]
+    fn a_free_placed_copy_writes_title_memory_and_gives_the_bytes() {
+        let len = 32;
+        let source: Vec<u8> = (0..len).map(|i| i as u8 + 1).collect();
+        let mut destination = vec![0; len];
+        let mut upload = vec![0; len];
+        let mut backing = vec![0; len];
+        let copy = placed(
+            destination.as_mut_ptr() as usize,
+            source.as_ptr() as usize,
+            len,
+            Some(upload.as_mut_ptr() as usize),
+            &mut backing,
+        );
+        let bytes = copy.prepare(true, false).expect("title memory took the copy");
+        assert_eq!(bytes, source);
+        assert_eq!(upload, source);
+        assert_eq!(destination, source);
+    }
+
+    #[test]
+    fn a_placed_copy_under_flights_writes_title_memory_only_for_the_title() {
+        let len = 32;
+        let source: Vec<u8> = (0..len).map(|i| 0x80u8 + i as u8).collect();
+        let mut destination = vec![0; len];
+        let mut upload = vec![0; len];
+        let mut backing = vec![0; len];
+        let copy = placed(
+            destination.as_mut_ptr() as usize,
+            source.as_ptr() as usize,
+            len,
+            Some(upload.as_mut_ptr() as usize),
+            &mut backing,
+        );
+        assert!(copy.prepare(false, false).is_none());
+        assert_eq!(upload, source);
+        assert_eq!(destination, vec![0; len]);
+
+        let mut destination = vec![0; len];
+        let mut upload = vec![0; len];
+        let copy = placed(
+            destination.as_mut_ptr() as usize,
+            source.as_ptr() as usize,
+            len,
+            Some(upload.as_mut_ptr() as usize),
+            &mut backing,
+        );
+        assert!(copy.prepare(false, true).is_none());
+        assert_eq!(upload, source);
+        assert_eq!(destination, source);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
