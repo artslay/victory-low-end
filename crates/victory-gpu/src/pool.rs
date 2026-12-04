@@ -1114,7 +1114,27 @@ pub(crate) unsafe fn texture(
             }
             Some(made)
         }
-        _ => {
+        (Err(e), _) => {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(
+                error = %e,
+                requested_bytes = info.SizeInBytes,
+                piece_bytes = piece.len,
+                block_bytes = block_size,
+                desc = ?d,
+                "CreatePlacedResource failed for a pooled texture"
+            );
+            lock(&TEXTURES).give(piece, now());
+            None
+        }
+        (Ok(()), None) => {
+            tracing::warn!(
+                requested_bytes = info.SizeInBytes,
+                piece_bytes = piece.len,
+                block_bytes = block_size,
+                desc = ?d,
+                "CreatePlacedResource returned success without a texture"
+            );
             lock(&TEXTURES).give(piece, now());
             None
         }
