@@ -447,7 +447,7 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
-/// start renames it over the library first ([`Blob::of`]).
+/// start renames it over the library first ([`Blob::of_names`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 /// Two-tier delta library beside [`LIBRARY_FILE`] so gameplay saves only write
 /// newly compiled PSOs instead of re-serialising the whole base file.
