@@ -1255,7 +1255,10 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
-
+        tracing::info!(
+            stage = "post_device_creation",
+            "host D3D12 initialization checkpoint"
+        );
         tracing::info!(phase = "EnumAdapterByLuid", "host D3D12 initialization stage");
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
