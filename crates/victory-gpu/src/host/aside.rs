@@ -42,15 +42,31 @@ impl Coming {
     }
 }
 
+/// How many background `victory-aside` worker threads to spawn
+/// (`VICTORY_ASIDE_THREADS`, 0..=4, default 1; `0` runs inline without a
+/// background thread).
+fn thread_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_ASIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .min(4)
+    })
+}
+
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_PASS_ASIDE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HEAP_PASS_ASIDE").is_none_or(|v| v != "0") && thread_count() > 0
+    })
 }
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// `work` begins on the thread for it, one after another; here and now if
-/// there is no such thread.
+/// `work` begins on the background `victory-aside` thread(s), or inline if
+/// `VICTORY_ASIDE_THREADS=0` / no thread could be started.
 pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
     let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
@@ -62,20 +78,38 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
         told.found(found);
     });
     let thread = THREAD.get_or_init(|| {
+        let count = thread_count();
+        if count == 0 {
+            return None;
+        }
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("victory-aside".into())
-            .spawn(move || {
-                crate::cores::keep_on_fast_cores("victory-aside");
-                // (The submitting thread waits for its pass at the lists' close.)
-                let mut priority = crate::cores::Priority::new();
-                jobs.into_iter().for_each(|job| {
-                    priority.keep();
-                    job()
+        let jobs = std::sync::Arc::new(Mutex::new(jobs));
+        let mut started = 0usize;
+        for i in 0..count {
+            let jobs = jobs.clone();
+            let name = if i == 0 {
+                "victory-aside".to_owned()
+            } else {
+                format!("victory-aside-{i}")
+            };
+            if std::thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    crate::cores::keep_on_fast_cores("victory-aside");
+                    let mut priority = crate::cores::Priority::new();
+                    loop {
+                        let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(job) = next else { break };
+                        priority.keep();
+                        job();
+                    }
                 })
-            })
-            .ok()
-            .map(|_| Mutex::new(send))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        (started > 0).then(|| Mutex::new(send))
     });
     match thread {
         Some(send) => {
