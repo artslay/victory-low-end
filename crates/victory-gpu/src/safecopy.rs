@@ -313,42 +313,6 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
 ///
 /// (`held` is what was fetched, and that is what the card has but for a torn
 /// fetch, `VICTORY_FETCH_CHECK` off or the piece suspect: then, as with a
-/// torn byte landed, a title that writes the torn value sends nothing up.)
-fn keep_title_bytes(title: &[u8], card: &[u8], held: &mut [u8]) -> u64 {
-    let mut kept = 0;
-    for ((held, &card), &title) in held.iter_mut().zip(card).zip(title) {
-        if card != *held && title != *held && title != card {
-            *held = card;
-            kept += 1;
-        }
-    }
-    kept
-}
-
-/// [`keep_title_bytes`] ahead of a [`merge`] of the same stretch; none if
-/// title memory is not there.
-///
-/// # Safety
-/// As [`merge`]'s.
-// (Its two pages of stack, probed on entry, are not for `land::piece`'s frame,
-// which every piece has with the switch off too.)
-#[inline(never)]
-pub(crate) unsafe fn keep_title(title: *const u8, now: *const u8, held: *mut u8, len: usize) -> u64 {
-    // SAFETY: the caller's. `now` is copied: the card may be writing it, and
-    // what `held` takes must be what was compared.
-    unsafe {
-        if !differ(now, held, len) {
-            return 0;
-        }
-        let (mut card, mut there) = ([0u8; 4096], [0u8; 4096]);
-        std::ptr::copy_nonoverlapping(now, card[..len].as_mut_ptr(), len);
-        if !copy(there.as_mut_ptr(), title, len) {
-            return 0;
-        }
-        keep_title_bytes(&there[..len], &card[..len], std::slice::from_raw_parts_mut(held, len))
-    }
-}
-
 /// Whether the `len` bytes at `a` and `b` differ.
 ///
 /// # Safety
