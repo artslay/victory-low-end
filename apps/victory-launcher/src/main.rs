@@ -11,6 +11,7 @@ mod app {
     #![allow(clippy::all)]
     use std::ffi::c_void;
     use std::fs::{self, File};
+    use std::io::Read;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
@@ -252,6 +253,8 @@ mod app {
         root: PathBuf,
         child: Option<Child>,
         shader_child: Option<Child>,
+        shader_log_reader: Option<File>,
+        shader_log_pending: Vec<u8>,
         watchdog_pressure_samples: u8,
         watchdog_triggered: bool,
     }
@@ -282,6 +285,77 @@ mod app {
             SendMessageW(state.log, EM_SETSEL, end, end as isize);
             SendMessageW(state.log, EM_REPLACESEL, 0, text.as_ptr() as isize);
             SendMessageW(state.log, EM_SCROLLCARET, 0, 0);
+        }
+    }
+
+    fn strip_ansi(value: &str) -> String {
+        let mut output = String::with_capacity(value.len());
+        let mut chars = value.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\\x1b' {
+                output.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('[') => {
+                    // CSI: parameters/intermediates end at a byte in 0x40..=0x7e.
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) { break; }
+                    }
+                }
+                Some(']') => {
+                    // OSC: terminated by BEL or ESC backslash.
+                    while let Some(next) = chars.next() {
+                        if next == '\\x07' { break; }
+                        if next == '\\x1b' {
+                            if chars.peek() == Some(&'\\\\') { chars.next(); }
+                            break;
+                        }
+                    }
+                }
+                Some(_) | None => {}
+            }
+        }
+        output
+    }
+
+    /// Append newly written shader-precompile output to the visible launcher
+    /// log. Keep incomplete lines between timer ticks so UTF-8 and line
+    /// boundaries are never split; strip terminal colour sequences.
+    fn poll_shader_output(state: &mut AppState, flush: bool) {
+        let mut bytes = Vec::new();
+        let read_error = match state.shader_log_reader.as_mut() {
+            Some(reader) => reader.read_to_end(&mut bytes).err().map(|e| e.to_string()),
+            None => None,
+        };
+        if let Some(error) = read_error {
+            state.shader_log_reader = None;
+            append_log(state, &format!("Не удалось читать журнал компиляции шейдеров: {error}"));
+        }
+
+        let mut pending = std::mem::take(&mut state.shader_log_pending);
+        pending.extend_from_slice(&bytes);
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        for (index, byte) in pending.iter().enumerate() {
+            if *byte == b'\\n' {
+                let mut end = index;
+                if end > start && pending[end - 1] == b'\\r' { end -= 1; }
+                lines.push(String::from_utf8_lossy(&pending[start..end]).into_owned());
+                start = index + 1;
+            }
+        }
+        if flush {
+            if start < pending.len() {
+                let mut end = pending.len();
+                if end > start && pending[end - 1] == b'\\r' { end -= 1; }
+                lines.push(String::from_utf8_lossy(&pending[start..end]).into_owned());
+            }
+        } else if start < pending.len() {
+            state.shader_log_pending.extend_from_slice(&pending[start..]);
+        }
+        for line in lines {
+            append_log(state, &strip_ansi(&line));
         }
     }
 
@@ -556,6 +630,10 @@ mod app {
         let log_path = logs.join(format!("shader_precompile_{stamp}.log"));
         let stdout = match File::create(&log_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", log_path.display())); return; } };
         let stderr = match stdout.try_clone() { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("Не удалось открыть журнал: {e}")); return; } };
+        let log_reader = match File::open(&log_path) {
+            Ok(file) => file,
+            Err(e) => { error_box(state.hwnd, &format!("Не удалось открыть журнал для отображения: {e}")); return; }
+        };
         let mut command = Command::new(&runtime);
         command.arg("shaders").arg(&game_dir).arg("--jobs").arg("4")
             .current_dir(&state.root).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr))
@@ -572,6 +650,8 @@ mod app {
             Ok(child) => {
                 let pid = child.id();
                 state.shader_child = Some(child);
+                state.shader_log_reader = Some(log_reader);
+                state.shader_log_pending.clear();
                 unsafe { EnableWindow(state.precompile_button, 0); EnableWindow(state.launch_button, 0); }
                 set_text(state.status, &format!("Компиляция шейдеров запущена (PID {pid})"));
                 append_log(state, &format!("Shader precompile: {}", game.display()));
@@ -686,6 +766,9 @@ mod app {
     }
 
     fn poll_child(state: &mut AppState) {
+        // Stream compiler stdout/stderr into the same GUI log while it runs.
+        poll_shader_output(state, false);
+
         if watchdog_enabled(state) && !state.watchdog_triggered {
             if let Some(pid) = state.child.as_ref().map(Child::id) {
                 if let Some(reason) = memory_pressure(pid) {
@@ -731,6 +814,10 @@ mod app {
             None => None,
         };
         if let Some(result) = shader_result {
+            // The process has exited and closed its output handles; drain the
+            // final bytes before releasing the reader and reporting the exit.
+            poll_shader_output(state, true);
+            state.shader_log_reader = None;
             state.shader_child = None;
             unsafe { EnableWindow(state.precompile_button, 1); EnableWindow(state.launch_button, 1); }
             match result {
@@ -795,6 +882,7 @@ mod app {
             watchdog_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             log: std::ptr::null_mut(), root, child: None, shader_child: None,
+            shader_log_reader: None, shader_log_pending: Vec::new(),
             watchdog_pressure_samples: 0, watchdog_triggered: false,
         };
         let raw = Box::into_raw(Box::new(state));
