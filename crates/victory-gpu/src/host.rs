@@ -1323,42 +1323,6 @@ fn create() -> windows::core::Result<Host> {
             conservative_raster_tier = conservative_raster_tier(&device),
             "host GPU feature targets"
         );
-        if o1.WaveLaneCountMax == 32 {
-            let cache_tag = if !mesh_supported {
-                "WAVE32_CS_V4+WAVE32_MS_V2"
-            } else {
-                "WAVE32_CS_V4"
-            };
-            tracing::info!(
-                cache_tag,
-                wave32_ms_emu = !mesh_supported,
-                mesh_fast = victory_shader::emit::mesh_fast_on(),
-                mesh_full = victory_shader::emit::mesh_full_on(),
-                mesh_oob_cull = victory_shader::emit::mesh_oob_cull_on(),
-                pascal_bary = victory_shader::emit::pascal_bary_on(),
-                pair_meet = victory_shader::emit::pair_meetings(),
-                lds_lockstep = victory_shader::emit::lds_lockstep_enabled(),
-                exact64 = victory_shader::emit::exact64_default_on(),
-                wave_folded = victory_shader::emit::wave_folded_on(),
-                single_wave = victory_shader::emit::single_wave_enabled(),
-                lds_regions = victory_shader::emit::lds_regions_enabled(),
-                local_any = victory_shader::emit::local_any_enabled(),
-                wave_retire = std::env::var_os("VICTORY_WAVE_RETIRE").is_none_or(|v| v != "0"),
-                wave_wide = std::env::var("VICTORY_WAVE_WIDE").unwrap_or_else(|_| "last".to_owned()),
-                "wave32 compute/emulated-mesh lowering active for console wave64 shaders (WaveLaneCountMax=32)"
-            );
-        }
-        if crate::shadow::exact_pool_on() || crate::descriptor::host::skip_unused_twins_on() {
-            tracing::info!(
-                exact_pool = crate::shadow::exact_pool_on(),
-                skip_unused_twins = crate::descriptor::host::skip_unused_twins_on(),
-                max_wave = o1.WaveLaneCountMax,
-                "NVIDIA / wave32 exact-view pool switches active (VICTORY_EXACT_POOL, VICTORY_SKIP_UNUSED_TWINS)"
-            );
-        }
-        let messages = debug
-            .then(|| device.cast::<ID3D12InfoQueue>().ok())
-            .flatten();
 
         tracing::info!(phase = "EnumAdapterByLuid", "host D3D12 initialization stage");
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -1410,6 +1374,46 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         tracing::info!(phase = "EnumAdapterByLuid", "host D3D12 initialization stage complete");
+
+
+        if o1.WaveLaneCountMax == 32 {
+            let cache_tag = if !mesh_supported {
+                "WAVE32_CS_V4+WAVE32_MS_V2"
+            } else {
+                "WAVE32_CS_V4"
+            };
+            tracing::info!(
+                cache_tag,
+                wave32_ms_emu = !mesh_supported,
+                mesh_fast = victory_shader::emit::mesh_fast_on(),
+                mesh_full = victory_shader::emit::mesh_full_on(),
+                mesh_oob_cull = victory_shader::emit::mesh_oob_cull_on(),
+                pascal_bary = victory_shader::emit::pascal_bary_on(),
+                pair_meet = victory_shader::emit::pair_meetings(),
+                lds_lockstep = victory_shader::emit::lds_lockstep_enabled(),
+                exact64 = victory_shader::emit::exact64_default_on(),
+                wave_folded = victory_shader::emit::wave_folded_on(),
+                single_wave = victory_shader::emit::single_wave_enabled(),
+                lds_regions = victory_shader::emit::lds_regions_enabled(),
+                local_any = victory_shader::emit::local_any_enabled(),
+                wave_retire = std::env::var_os("VICTORY_WAVE_RETIRE").is_none_or(|v| v != "0"),
+                wave_wide = std::env::var("VICTORY_WAVE_WIDE").unwrap_or_else(|_| "last".to_owned()),
+                "wave32 compute/emulated-mesh lowering active for console wave64 shaders (WaveLaneCountMax=32)"
+            );
+        }
+        if crate::shadow::exact_pool_on() || crate::descriptor::host::skip_unused_twins_on() {
+            tracing::info!(
+                exact_pool = crate::shadow::exact_pool_on(),
+                skip_unused_twins = crate::descriptor::host::skip_unused_twins_on(),
+                max_wave = o1.WaveLaneCountMax,
+                "NVIDIA / wave32 exact-view pool switches active (VICTORY_EXACT_POOL, VICTORY_SKIP_UNUSED_TWINS)"
+            );
+        }
+        let messages = debug
+            .then(|| device.cast::<ID3D12InfoQueue>().ok())
+            .flatten();
+
+
 
         tracing::info!(phase = "CreateCommandQueue", "host D3D12 initialization stage");
         let queue: ID3D12CommandQueue = device
