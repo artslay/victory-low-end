@@ -292,11 +292,15 @@ mod app {
     }
 
     fn control(state: &AppState, id: u16, class: &str, caption: &str, style: u32, ex_style: u32) -> Hwnd {
+        // A CBS_DROPDOWNLIST window's height includes the closed control
+        // and the popup list area. Creating it at 10 px and later resizing
+        // it to 30 px leaves no usable area for the drop-down list.
+        let initial_height = if class == "COMBOBOX" { 160 } else { 10 };
         let class = wide(class);
         let caption = wide(caption);
         unsafe {
             CreateWindowExW(ex_style, class.as_ptr(), caption.as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, 0, 0, 10, 10,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, 0, 0, 180, initial_height,
                 state.hwnd, id as usize as Hmenu, state.instance, std::ptr::null_mut())
         }
     }
@@ -381,9 +385,11 @@ mod app {
         move_control(state, ID_GAME, margin, 82, game_width, 30);
         move_control(state, ID_BROWSE, margin + game_width + 8, 81, browse_width, 32);
         move_control(state, ID_CONSOLE_LABEL, margin, 128, 80, 22);
-        move_control(state, ID_CONSOLE, margin + 82, 124, 180, 30);
+        // Keep enough window height allocated for the drop-down list.
+        // Only the closed selection field is visible until the user opens it.
+        move_control(state, ID_CONSOLE, margin + 82, 124, 180, 160);
         move_control(state, ID_OUTPUT_LABEL, margin + 285, 128, 82, 22);
-        move_control(state, ID_OUTPUT, margin + 370, 124, 150, 30);
+        move_control(state, ID_OUTPUT, margin + 370, 124, 150, 160);
         move_control(state, ID_WATCHDOG, margin, 168, 310, 24);
         move_control(state, ID_PRECOMPILE, margin + 320, 162, 190, 36);
         move_control(state, ID_LAUNCH, width - margin - 180, 162, 180, 36);
