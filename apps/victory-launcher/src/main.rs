@@ -359,7 +359,7 @@ mod app {
         if flush {
             if start < pending.len() {
                 let mut end = pending.len();
-                if end > start && pending[end - 1] == b'\\r' { end -= 1; }
+                if end > start && pending[end - 1] == b'\r' { end -= 1; }
                 lines.push(String::from_utf8_lossy(&pending[start..end]).into_owned());
             }
         } else if start < pending.len() {
