@@ -1642,6 +1642,7 @@ fn off_elements_reason(offset: u64, stride: u32, raw: bool, element: u64, has_ra
     (element > 0 && !offset.is_multiple_of(element)).then_some(3)
 }
 
+#[cfg(test)]
 fn off_elements(offset: u64, stride: u32, raw: bool, element: u64, has_raw_twins: bool) -> bool {
     off_elements_reason(offset, stride, raw, element, has_raw_twins).is_some()
 }
@@ -1720,14 +1721,22 @@ fn move_raw_supported() -> bool {
 /// (fixes 500-680/frame null middle-LOD tree/prop views on Polaris RX 570/580/590
 /// and RDNA 2).
 ///
-/// `VICTORY_EXACT_UNALIGNED_TWINS=0|1`; default OFF (opt-in via `=1`).
+/// `VICTORY_EXACT_UNALIGNED_TWINS=0|1` overrides the driver probe.
+/// By default, use `exact_pool` when this driver's raw descriptor layout
+/// cannot be shifted safely (notably older AMD descriptor layouts).
 pub(crate) fn exact_unaligned_twins_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_EXACT_UNALIGNED_TWINS").is_ok_and(|v| v.trim() == "1");
+        let override_value = std::env::var("VICTORY_EXACT_UNALIGNED_TWINS").ok();
+        let on = match override_value.as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => !move_raw_supported(),
+        };
         if on {
             tracing::info!(
-                "unaligned raw-twin SRVs routed via exact_pool (VICTORY_EXACT_UNALIGNED_TWINS=1)"
+                forced = override_value.is_some(),
+                "unaligned raw-twin SRVs routed via exact_pool"
             );
         }
         on
