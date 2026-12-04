@@ -1359,26 +1359,8 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = CreateEventW(None, false, false, None)?;
-        let rtvs: ID3D12DescriptorHeap =
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: RTV_RING,
-                ..Default::default()
-            })?;
-        let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let dsvs: ID3D12DescriptorHeap =
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-                NumDescriptors: RTV_RING,
-                ..Default::default()
-            })?;
-        let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+
+        tracing::info!(phase = "EnumAdapterByLuid", "host D3D12 initialization stage");
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -1391,7 +1373,113 @@ fn create() -> windows::core::Result<Host> {
                 vram_mb = desc.DedicatedVideoMemory >> 20,
                 "host D3D12 adapter"
             );
+        } else {
+            tracing::warn!("host D3D12 adapter could not be matched to the device LUID");
         }
+        if let Some(adapter) = adapter.as_ref() {
+            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: DXGI fills the two memory-budget structures.
+            let local_result = unsafe {
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+            };
+            // SAFETY: DXGI fills the shared-memory budget structure.
+            let shared_result = unsafe {
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+            };
+            match (local_result, shared_result) {
+                (Ok(()), Ok(())) => tracing::info!(
+                    local_budget_mb = local.Budget >> 20,
+                    local_usage_mb = local.CurrentUsage >> 20,
+                    local_available_reservation_mb = local.AvailableForReservation >> 20,
+                    local_reservation_mb = local.CurrentReservation >> 20,
+                    shared_budget_mb = shared.Budget >> 20,
+                    shared_usage_mb = shared.CurrentUsage >> 20,
+                    shared_available_reservation_mb = shared.AvailableForReservation >> 20,
+                    shared_reservation_mb = shared.CurrentReservation >> 20,
+                    "initial DXGI video-memory budget"
+                ),
+                (local_result, shared_result) => {
+                    if let Err(e) = local_result {
+                        tracing::warn!(segment = "local", error = %e, "initial DXGI video-memory query failed");
+                    }
+                    if let Err(e) = shared_result {
+                        tracing::warn!(segment = "shared", error = %e, "initial DXGI video-memory query failed");
+                    }
+                }
+            }
+        }
+        tracing::info!(phase = "EnumAdapterByLuid", "host D3D12 initialization stage complete");
+
+        tracing::info!(phase = "CreateCommandQueue", "host D3D12 initialization stage");
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .map_err(|e| {
+                tracing::error!(phase = "CreateCommandQueue", error = %e, "host D3D12 initialization failed");
+                e
+            })?;
+        tracing::info!(phase = "CreateCommandQueue", "host D3D12 initialization stage complete");
+
+        tracing::info!(phase = "CreateFence", "host D3D12 initialization stage");
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| {
+            tracing::error!(phase = "CreateFence", error = %e, "host D3D12 initialization failed");
+            e
+        })?;
+        tracing::info!(phase = "CreateFence", "host D3D12 initialization stage complete");
+
+        tracing::info!(phase = "CreateEventW", "host D3D12 initialization stage");
+        let event = CreateEventW(None, false, false, None).map_err(|e| {
+            tracing::error!(phase = "CreateEventW", error = %e, "host D3D12 initialization failed");
+            e
+        })?;
+        tracing::info!(phase = "CreateEventW", "host D3D12 initialization stage complete");
+
+        tracing::info!(
+            phase = "CreateDescriptorHeap_RTV",
+            descriptors = RTV_RING,
+            "host D3D12 initialization stage"
+        );
+        let rtvs: ID3D12DescriptorHeap =
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: RTV_RING,
+                ..Default::default()
+            }).map_err(|e| {
+                tracing::error!(
+                    phase = "CreateDescriptorHeap_RTV",
+                    descriptors = RTV_RING,
+                    error = %e,
+                    "host D3D12 initialization failed"
+                );
+                e
+            })?;
+        let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        tracing::info!(phase = "CreateDescriptorHeap_RTV", "host D3D12 initialization stage complete");
+
+        tracing::info!(
+            phase = "CreateDescriptorHeap_DSV",
+            descriptors = RTV_RING,
+            "host D3D12 initialization stage"
+        );
+        let dsvs: ID3D12DescriptorHeap =
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: RTV_RING,
+                ..Default::default()
+            }).map_err(|e| {
+                tracing::error!(
+                    phase = "CreateDescriptorHeap_DSV",
+                    descriptors = RTV_RING,
+                    error = %e,
+                    "host D3D12 initialization failed"
+                );
+                e
+            })?;
+        let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        tracing::info!(phase = "CreateDescriptorHeap_DSV", "host D3D12 initialization stage complete");
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
