@@ -25,6 +25,12 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# Forensic helpers whose instrumentation is not part of the ordinary runtime.
+clobber-diagnostics = ["diagnostics"]
+# Optional host Frame Generation bridge (requires a matching FidelityFX DLL).
+framegen = []
+# Detailed title-side list/submit/present timing instrumentation.
+title-timing = []
 
 [lints]
 workspace = true
