@@ -7116,7 +7116,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// Every live copy of any of title memory `[from, to)` that the tables name,
 /// with which, under their locks: `each` may only look. False if one was
 /// busy, which is not waited for (diagnostics: `crate::clobber`).
-#[cfg(feature = "clobber-diagnostics")]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn live_in(from: usize, to: usize, each: &mut dyn FnMut(&'static str, &Shadow)) -> bool {
     // One asking at a time, and one table: none is busy because of another asking.
     static ASKING: Mutex<()> = Mutex::new(());
