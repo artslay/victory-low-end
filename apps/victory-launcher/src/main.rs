@@ -303,7 +303,7 @@ mod app {
         let mut output = String::with_capacity(value.len());
         let mut chars = value.chars().peekable();
         while let Some(ch) = chars.next() {
-            if ch != '\\x1b' {
+            if ch != '\x1b' {
                 output.push(ch);
                 continue;
             }
@@ -317,9 +317,9 @@ mod app {
                 Some(']') => {
                     // OSC: terminated by BEL or ESC backslash.
                     while let Some(next) = chars.next() {
-                        if next == '\\x07' { break; }
-                        if next == '\\x1b' {
-                            if chars.peek() == Some(&'\\\\') { chars.next(); }
+                        if next == '\x07' { break; }
+                        if next == '\x1b' {
+                            if chars.peek() == Some(&'\\') { chars.next(); }
                             break;
                         }
                     }
@@ -349,9 +349,9 @@ mod app {
         let mut lines = Vec::new();
         let mut start = 0usize;
         for (index, byte) in pending.iter().enumerate() {
-            if *byte == b'\\n' {
+            if *byte == b'\n' {
                 let mut end = index;
-                if end > start && pending[end - 1] == b'\\r' { end -= 1; }
+                if end > start && pending[end - 1] == b'\r' { end -= 1; }
                 lines.push(String::from_utf8_lossy(&pending[start..end]).into_owned());
                 start = index + 1;
             }
