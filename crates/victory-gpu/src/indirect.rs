@@ -43,6 +43,18 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 
+/// Synthetic `kind` for single-record emulated mesh indirect calls: reads
+/// `uint3` dispatch counts at `src_stride` intervals and writes a packed
+/// 64-byte slot per record into `dst_args`:
+/// - `+0`:  `DispatchArguments` (`gx, gy, gz`)
+/// - `+16`: `DrawArguments` for `max_primitives == 64` (`192, gx, 0, 0`)
+/// - `+32`: `DrawArguments` for `max_primitives == 128` (`384, gx, 0, 0`)
+/// - `+48`: `DrawArguments` for `emu_verts` (default `768` for `max_primitives == 256`, or custom)
+pub(crate) const EMU_MESH_KIND: u32 = 11;
+/// Packed GPU-bump-allocated emulated mesh record kind (`VICTORY_MESH_PACKED=1`).
+pub(crate) const MESH_PACKED_KIND: u32 = 12;
+/// Packed GPU-bump-allocated emulated mesh record kind (`VICTORY_MESH_PACKED=1`).
+pub(crate) const MESH_PACKED_KIND: u32 = 12;
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
@@ -254,6 +266,21 @@ fn make() -> windows::core::Result<Clamp> {
     make_for(device)
 }
 
+fn meta() -> Option<&'static Clamp> {
+    static META: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    META.get_or_init(|| {
+        let Some(h) = host() else { return None };
+        match make_shader_for(&h.device, META_SOURCE, "mesh_emu_meta") {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "no mesh emulation meta shader");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
@@ -320,6 +347,28 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
+/// Updates the emulated mesh indirect draw-arguments / group-counter buffer at
+/// `meta_gpu` (`mode == 0`: initialize `{arg, 0, 0, 0}`; `mode == 1`: clamp
+/// `InstanceCount <= arg`). Replaces compute root signature and pipeline.
+pub(crate) fn mesh_emu_meta(list: &HostList, meta_gpu: u64, mode: u32, arg: u32) -> bool {
+    let Some(m) = meta() else {
+        return false;
+    };
+    let l = &list.list;
+    let constants = [mode, arg];
+    // SAFETY: an open list with our root signature, pipeline, and live `meta_gpu` UAV.
+    unsafe {
+        l.SetComputeRootSignature(&m.root);
+        l.SetPipelineState(&m.pso);
+        l.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+        l.SetComputeRootUnorderedAccessView(1, meta_gpu);
+        l.Dispatch(1, 1, 1);
+    }
+    list.keep(&m.root);
+    list.keep(&m.pso);
+    true
+}
+
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
 fn min_stride(kind: u32) -> Option<u32> {
     match kind {
@@ -384,6 +433,41 @@ pub(crate) fn bound_ahead(
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+}
+
+/// [`bound`] / [`bound_ahead`] for single-record emulated mesh draws
+/// (`EMU_MESH_KIND`): reads `records` dispatch triples at `src_stride`
+/// intervals from `src` and writes packed 64-byte `{ Dispatch(12B), 0(4B),
+/// Draw192(16B), Draw384(16B), DrawCustom(16B) }` slots into a scratch buffer
+/// left in `INDIRECT_ARGUMENT`.
+pub(crate) fn bound_emu_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    src_stride: u32,
+    records: u32,
+    emu_verts: u32,
+    emu_cap: u32,
+    ahead: bool,
+) -> Option<ID3D12Resource> {
+    let _ = validate_layout((EMU_MESH_KIND, src_stride, records), src.1, None)?;
+    let dst_bytes = u64::from(EMU_MESH_SLOT_BYTES).checked_mul(u64::from(records))?;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(dst_bytes)?);
+    let before = list.indirect_state(&dst);
+    let recorded = record_clamp_emu(
+        c,
+        &list.list,
+        (&dst, before),
+        budget,
+        src,
+        None,
+        (EMU_MESH_KIND, src_stride, records),
+        u32::from(ahead) << 1,
+        (emu_verts, emu_cap),
+    );
+    if recorded {
+        list.indirect_readable(&dst);
+    }
+    recorded.then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -530,6 +614,24 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// The extended 8-source, 256-thread batched clamp pipeline (`VICTORY_INDIRECT_BATCH8=1`
+/// or `VICTORY_MESH_PACKED=1`).
+fn batch_clamp8() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE_8));
+            match made {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no 8-source batched argument clamp: falling back to 4-source");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
 /// buffer) and of the `recent` ones after it. The table to add them to,
@@ -541,14 +643,35 @@ pub(crate) fn open_batch(
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
-    let c = batch_clamp()?;
-    let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst, base, before) = list.batch_place()?;
+    let want8 = batch::batch8_on() || batch::mesh_packed_on();
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
+    if want8 && let Some(c8) = batch_clamp8() {
+        let budget = list.budget()?;
+        let (jobs, at) = list.scratch(batch::TABLE)?;
+        let (dst, base, before) = list.batch_place()?;
+        let mut ids = [0u64; batch::SOURCES_8];
+        let mut sources = [gpu(source.1)?; batch::SOURCES_8];
+        ids[0] = source.0;
+        let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES_8 - 1);
+        for (i, (id, buffer)) in others.enumerate() {
+            if let Some(addr) = gpu(buffer) {
+                list.keep(buffer);
+                (ids[i + 1], sources[i + 1]) = (*id, addr);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+        batch::record8(c8, &list.list, (&dst, before), budget, sources, jobs);
+        // SAFETY: the list's own upload memory of `batch::TABLE` bytes.
+        return Some((unsafe { batch::Table::new8(at, base, ids) }, dst));
+    }
+    let c = batch_clamp()?;
+    let budget = list.budget()?;
+    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let (dst, base, before) = list.batch_place()?;
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
@@ -3325,6 +3448,334 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every execution runs what it asked for");
         }
+    }
+
+            sources.push(buffer);
+        }
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        for _ in 0..2 {
+            // SAFETY: the mapping holds 256 bytes; nothing runs.
+            unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
+            let mut expected = 0;
+            // More batches than one scratch buffer holds.
+            for k in 0..12u32 {
+                let (mut table, scratch) =
+                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
+                // SAFETY: an open list; the worker's root signature and
+                // pipeline; buffers the test holds until the list has run.
+                unsafe {
+                    list.list.SetComputeRootSignature(&worker.root);
+                    list.list.SetPipelineState(&worker.pso);
+                    list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                }
+                for (id, record) in [(1u64, 3 + k % 4), (2, 5), (1, 0), (2, 5)] {
+                    let at = table.place(id, u64::from(record) * 32, 2).unwrap();
+                    // SAFETY: as above.
+                    unsafe { list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0) };
+                    expected += record + if id == 1 { 1 } else { 100 };
+                }
+            }
+            list.close();
+            assert_eq!(host.log_messages(), None, "the debug layer found an error");
+            host.execute(&[&list]);
+            list.reset();
+            // SAFETY: the list has run; a mapped buffer.
+            let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
+            assert_eq!(hits, expected, "every execution runs what it asked for");
+        }
+    }
+
+    #[test]
+    fn emulated_mesh_indirect_sequence_closes_and_executes() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Some(bufs) = host.mesh_emu_buffers() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some((src_buf, src_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: mapped host buffer with 256 bytes.
+        unsafe {
+            let words = src_ptr.cast::<u32>();
+            words.write(1);
+            words.add(1).write(1);
+            words.add(2).write(1);
+        }
+        let make_sig = |kind: D3D12_INDIRECT_ARGUMENT_TYPE, stride: u32| -> ID3D12CommandSignature {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: kind,
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: stride,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: valid signature description on live host device.
+            unsafe {
+                host.device
+                    .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                    .expect("command signature");
+            }
+            sig.unwrap()
+        };
+        let dispatch_sig = make_sig(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12);
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker cs");
+
+        let bounded = bound(&list, (&src_buf, 0), None, (10, 12, 1)).expect("bound");
+        assert!(mesh_emu_meta(&list, bufs.meta_gpu, 0, 192));
+        let l = &list.list;
+        // SAFETY: open list with live compute pipeline and scratch UAVs.
+        unsafe {
+            l.ResourceBarrier(&[uav_barrier()]);
+            l.SetComputeRootSignature(&worker.root);
+            l.SetPipelineState(&worker.pso);
+            l.SetComputeRootUnorderedAccessView(0, bufs.out_gpu);
+            l.ExecuteIndirect(&dispatch_sig, 1, &bounded, 0, None, 0);
+        }
+        // SAFETY: wait for worker write before clamping meta buffer.
+        unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+        assert!(mesh_emu_meta(&list, bufs.meta_gpu, 1, 64));
+        // SAFETY: transition scratch buffers out to read/indirect and back to UAV.
+        unsafe {
+            l.ResourceBarrier(&[
+                uav_barrier(),
+                transition(
+                    &bufs.out_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+                transition(
+                    &bufs.meta_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ),
+            ]);
+            l.ResourceBarrier(&[
+                transition(
+                    &bufs.out_buf,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+                transition(
+                    &bufs.meta_buf,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ]);
+        }
+        list.keep(&bounded);
+        list.keep(&dispatch_sig);
+        list.keep(&worker.root);
+        list.keep(&worker.pso);
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+    }
+
+    #[test]
+    fn warp_emu_mesh_window_writes_clamped_dispatch_and_draw_pairs() {
+        let Some(mut h) = WarpHarness::new() else {
+            return;
+        };
+        // Four 32-byte source records -> four 64-byte destination slots:
+        // 0: normal (5, 1, 1) -> dispatch (5,1,1), draws (192/384/768, 5, 0, 0)
+        // 1: zero   (0, 1, 1) -> dispatch (0,0,0), draws (192/384/768, 0, 0, 0)
+        // 2: >cap   (5000, 1, 1) with cap=64 -> dispatch (64,1,1), draws (..., 64, 0, 0)
+        // 3: garbage (0xFFFF_FFFF...) with ahead=true -> (0,0,0), draws (..., 0, 0, 0)
+        let (src, src_ptr, _) = h.shared_buffer(256);
+        let (dst, dst_ptr, _) = h.shared_buffer(512);
+        let (_budget, budget_ptr, budget_gpu) = h.shared_buffer(64);
+        // SAFETY: mapped host buffers sized above.
+        unsafe {
+            let s = std::slice::from_raw_parts_mut(src_ptr.cast::<u32>(), 64);
+            s.fill(0);
+    /// A batch writes an emulated mesh record as [`record_clamp_emu`] does:
+    /// capped, empty for what the title has not filled, with the draws of
+    /// its vertices; the same record with other vertices is another place.
+    #[test]
+    fn batch_clamps_emulated_mesh_records() {
+        let Some(mut h) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_from(&h.device, batch::SOURCE).expect("the batched clamp must compile");
+        let (_src, src_ptr, src_gpu) = h.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = h.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = h.shared_buffer(batch::TABLE);
+        let (back, back_ptr, _) = h.shared_buffer(4096);
+        let dst = h.default_uav(64 << 10);
+        // SAFETY: mapped buffers, which nothing reads yet; an open list.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(src_ptr, 0, 256);
+            let s = std::slice::from_raw_parts_mut(src_ptr.cast::<u32>(), 64);
+            s[0..3].copy_from_slice(&[5, 1, 1]);
+            s[8..11].copy_from_slice(&[0, 1, 1]);
+            s[16..19].copy_from_slice(&[5000, 1, 1]);
+            s[24..27].copy_from_slice(&[u32::MAX; 3]);
+            batch::record(&pass, &h.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            let mut table = batch::Table::new(table_ptr, 0, [1, 0, 0, 0]);
+            let last = batch::emu(768, 64).unwrap();
+            for r in 0..4u64 {
+                assert_eq!(table.place_emu(1, r * 32, EMU_MESH_KIND, last), Some(r * 64));
+            }
+            assert_eq!(table.place_emu(1, 0, EMU_MESH_KIND, batch::emu(300, 9).unwrap()), Some(256));
+            assert_eq!(table.place_emu(1, 0, EMU_MESH_KIND, last), Some(0));
+            assert_eq!(table.place(1, 0, 10), Some(320));
+            h.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            h.list.CopyBufferRegion(&back, 0, &dst, 0, 1024);
+        }
+        h.submit_and_wait();
+        // SAFETY: the list has run; mapped words.
+        let out = unsafe { std::slice::from_raw_parts(back_ptr.cast::<u32>(), 96) };
+        let emu = |n: u32, verts: u32| [n, u32::from(n > 0), u32::from(n > 0), 0, 192, n, 0, 0, 384, n, 0, 0, verts, n, 0, 0];
+        assert_eq!(out[0..16], emu(5, 768));
+        assert_eq!(out[16..32], emu(0, 768));
+        assert_eq!(out[32..48], emu(64, 768));
+        assert_eq!(out[48..64], emu(0, 768));
+        assert_eq!(out[64..80], emu(5, 300));
+        assert_eq!(out[80..83], [5, 1, 1], "a native mesh record");
+        assert_eq!(batch::emu(1 << 16, 1), None);
+    }
+
+    /// Console 1D indirect mesh records (such as terrain/sand tessellation
+    /// `(1593, 0, 0)` or `(276, 0, 0)`) leave Y and Z zero; all three clamp
+    /// shaders (`SOURCE`, `batch::SOURCE`, `batch::SOURCE_8` including
+    /// `MESH_PACKED_KIND`) must emit `(X, 1, 1)` rather than dropping them.
+    #[test]
+    fn console_1d_mesh_records_x_zero_zero_dispatch_with_y1_z1() {
+        let Some(mut h) = WarpHarness::new() else {
+            return;
+        };
+        let pass4 = make_from(&h.device, batch::SOURCE).expect("batch::SOURCE must compile");
+        let pass8 = make_from(&h.device, batch::SOURCE_8).expect("batch::SOURCE_8 must compile");
+        let (src, src_ptr, src_gpu) = h.shared_buffer(256);
+        let (dst_native, dst_native_ptr, _) = h.shared_buffer(256);
+        let (dst_emu, dst_emu_ptr, _) = h.shared_buffer(512);
+        let (_budget, budget_ptr, budget_gpu) = h.shared_buffer(256);
+        let (_table4, table4_ptr, table4_gpu) = h.shared_buffer(batch::TABLE);
+        let (_table8, table8_ptr, table8_gpu) = h.shared_buffer(batch::TABLE);
+        let (back4, back4_ptr, _) = h.shared_buffer(1024);
+        let (back8, back8_ptr, _) = h.shared_buffer(1024);
+        let dst4 = h.default_uav(64 << 10);
+        let dst8 = h.default_uav(64 << 10);
+        // SAFETY: mapped buffers sized above, open command list.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            let s = std::slice::from_raw_parts_mut(src_ptr.cast::<u32>(), 64);
+            s.fill(0);
+            // 0: (1593, 0, 0) — terrain/sand tessellation pattern
+            s[0..3].copy_from_slice(&[1593, 0, 0]);
+            // 1: (276, 0, 0)
+            s[8..11].copy_from_slice(&[276, 0, 0]);
+            // 2: (0, 0, 0) — genuinely empty
+            s[16..19].copy_from_slice(&[0, 0, 0]);
+            // 3: (u32::MAX, 0, 0) — unfilled slot
+            s[24..27].copy_from_slice(&[u32::MAX, 0, 0]);
+
+            // 1a. Single/windowed native mesh (kind 10)
+            assert!(record_clamp_as(
+                &h.clamp,
+                &h.list,
+                (&dst_native, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                None,
+                (10, 32, 4),
+                false,
+            ));
+            // 1b. Single/windowed emulated mesh (kind 11, cap 809)
+            assert!(record_clamp_emu(
+                &h.clamp,
+                &h.list,
+                (&dst_emu, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                None,
+                (EMU_MESH_KIND, 32, 4),
+                2,
+                (384, 809),
+            ));
+
+            // 2. 4-source batch::SOURCE (native kind 10 + emulated kind 11; each slot is 64 B)
+            batch::record(&pass4, &h.list, (&dst4, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table4_gpu);
+            let mut t4 = batch::Table::new(table4_ptr, 0, [1, 0, 0, 0]);
+            let last = batch::emu(384, 809).unwrap();
+            assert_eq!(t4.place(1, 0, 10), Some(0));       // (1593, 0, 0) native
+            assert_eq!(t4.place(1, 32, 10), Some(64));     // (276, 0, 0) native
+            assert_eq!(t4.place(1, 64, 10), Some(128));    // (0, 0, 0) native
+            assert_eq!(t4.place(1, 96, 10), Some(192));    // (u32::MAX, 0, 0) native
+            assert_eq!(t4.place_emu(1, 0, EMU_MESH_KIND, last), Some(256));  // (1593, 0, 0) emu -> 809
+            assert_eq!(t4.place_emu(1, 32, EMU_MESH_KIND, last), Some(320)); // (276, 0, 0) emu -> 276
+            h.list.ResourceBarrier(&[transition(&dst4, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            h.list.CopyBufferRegion(&back4, 0, &dst4, 0, 512);
+
+            // 3. 8-source batch::SOURCE_8 (native 10, emu 11, packed 12; each slot is 64 B)
+            batch::record8(&pass8, &h.list, (&dst8, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 8], table8_gpu);
+            let mut t8 = batch::Table::new8(table8_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]);
+            t8.set_mesh_scratch(0x1_0000_0000, 32 << 20);
+            assert_eq!(t8.place(1, 0, 10), Some(0));       // (1593, 0, 0) native
+            assert_eq!(t8.place_emu(1, 32, EMU_MESH_KIND, last), Some(64)); // (276, 0, 0) emu
+            // (276, 0, 0) packed (kind 12): 384 verts, 16 blocks/group (4 KiB/group)
+            assert_eq!(t8.place_mesh_packed(1, 32, 384, 16, true), Some(128));
+            // (0, 0, 0) packed (kind 12): must emit 0 instances
+            assert_eq!(t8.place_mesh_packed(1, 64, 384, 16, false), Some(192));
+            h.list.ResourceBarrier(&[transition(&dst8, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            h.list.CopyBufferRegion(&back8, 0, &dst8, 0, 512);
+        }
+        h.submit_and_wait();
+
+        // SAFETY: GPU finished writing all readback buffers.
+        let (out_native, out_emu, out4, out8) = unsafe {
+            (
+                std::slice::from_raw_parts(dst_native_ptr.cast::<u32>(), 32),
+                std::slice::from_raw_parts(dst_emu_ptr.cast::<u32>(), 64),
+                std::slice::from_raw_parts(back4_ptr.cast::<u32>(), 128),
+                std::slice::from_raw_parts(back8_ptr.cast::<u32>(), 128),
+            )
+        };
+        let emu = |n: u32| [n, u32::from(n > 0), u32::from(n > 0), 0, 192, n, 0, 0, 384, n, 0, 0, 384, n, 0, 0];
+
+        // 1a. indirect::SOURCE native
+        assert_eq!(&out_native[0..3], &[1593, 1, 1], "native SOURCE (1593,0,0) -> (1593,1,1)");
+        assert_eq!(&out_native[8..11], &[276, 1, 1], "native SOURCE (276,0,0) -> (276,1,1)");
+        assert_eq!(&out_native[16..19], &[0, 1, 1], "native SOURCE (0,0,0) -> (0,1,1)");
+        assert_eq!(&out_native[24..27], &[0, 0, 0], "native SOURCE (u32::MAX,0,0) zeroed");
+
+        // 1b. indirect::SOURCE emulated
+        assert_eq!(&out_emu[0..16], &emu(809), "emu SOURCE (1593,0,0) clamped to cap 809 with y=1,z=1");
+        assert_eq!(&out_emu[16..32], &emu(276), "emu SOURCE (276,0,0) -> 276 with y=1,z=1");
+        assert_eq!(&out_emu[32..48], &emu(0), "emu SOURCE (0,0,0) stays empty");
+        assert_eq!(&out_emu[48..64], &emu(0), "emu SOURCE (u32::MAX,0,0) zeroed");
+
+        // 2. batch::SOURCE (each job slot is 16 u32s = 64 bytes)
+        assert_eq!(&out4[0..3], &[1593, 1, 1], "batch4 native (1593,0,0) -> (1593,1,1)");
+        assert_eq!(&out4[16..19], &[276, 1, 1], "batch4 native (276,0,0) -> (276,1,1)");
+        assert_eq!(&out4[32..35], &[0, 1, 1], "batch4 native (0,0,0) -> (0,1,1)");
+        assert_eq!(&out4[48..51], &[0, 0, 0], "batch4 native (u32::MAX,0,0) zeroed");
+        assert_eq!(&out4[64..80], &emu(809), "batch4 emu (1593,0,0) -> 809");
+        assert_eq!(&out4[80..96], &emu(276), "batch4 emu (276,0,0) -> 276");
+
+        // 3. batch::SOURCE_8
+        assert_eq!(&out8[0..3], &[1593, 1, 1], "batch8 native (1593,0,0) -> (1593,1,1)");
+        assert_eq!(&out8[16..32], &emu(276), "batch8 emu (276,0,0) -> 276");
+        // packed record at slot 2 (byte offset 128, u32 index 32): [addr_lo, addr_hi, gx, gy, gz, pad, addr_lo, addr_hi, verts, instances, 0, 0]
+        assert_eq!(&out8[34..37], &[276, 1, 1], "batch8 packed (276,0,0) dispatch -> (276,1,1)");
+        assert_eq!(&out8[40..42], &[384, 276], "batch8 packed (276,0,0) draw -> 384 verts, 276 instances");
+        // packed (0,0,0) at slot 3 (byte offset 192, u32 index 48)
+        assert_eq!(&out8[50..53], &[0, 0, 0], "batch8 packed (0,0,0) dispatch stays empty");
+        assert_eq!(&out8[56..58], &[384, 0], "batch8 packed (0,0,0) draw -> 0 instances");
     }
 
     /// What clamps of a frame cost on the card one by one and in batches
