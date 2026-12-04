@@ -40,15 +40,20 @@ pub fn title_physical_cores() -> &'static [(u32, u8)] {
     CORES.get_or_init(|| {
         let records = cpu_sets_full();
         let fastest = records.iter().map(|record| record.1).max().unwrap_or(0);
+        // Keep the submitting thread's reserved physical core out of the
+        // title's ideal-processor rotation when VICTORY_LANE_CORE is active.
+        let reserved = one_core(&cpu_sets())
+            .filter(|_| lane_core())
+            .map_or_else(Vec::new, |(own, _)| own);
         let mut seen = Vec::new();
         let mut cores = Vec::new();
         for &(id, class, core, logical_processor) in &records {
-            if class == fastest && !seen.contains(&core) {
+            if class == fastest && !reserved.contains(&id) && !seen.contains(&core) {
                 seen.push(core);
                 cores.push((id, logical_processor));
             }
         }
-        tracing::info!(cores = ?cores, "one logical processor per physical core for title threads");
+        tracing::info!(cores = ?cores, reserved = ?reserved, "one logical processor per physical core for title threads");
         cores
     }).as_slice()
 }
