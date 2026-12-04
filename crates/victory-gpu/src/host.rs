@@ -9061,11 +9061,17 @@ impl HostList {
         }
     }
 
-    /// Moves host texture `copy` to `wanted` (a host state) in this list,
-    /// as [`HostList::transition`] does a title resource's host copy, and
-    /// records the barrier: for textures that are not a title resource's
-    /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    /// Moves a host texture to `wanted` and returns its transition barrier,
+    /// if its state changes. The list's states retain the texture until reset;
+    /// its first use is handled by the submission prelude.
+    ///
+    /// The caller records the returned barrier alongside any other barriers
+    /// that must precede the work using this texture.
+    pub(crate) fn move_texture(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -9080,13 +9086,21 @@ impl HostList {
             }
         };
         drop(states);
-        if let Some(before) = before {
-            let barrier = transition(
+        before.map(|before| {
+            transition(
                 &copy.texture,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATES(wanted as i32),
-            );
-            // SAFETY: an open list and a live texture.
+            )
+        })
+    }
+
+    /// Moves host texture `copy` to `wanted`, recording its transition now.
+    /// Use this where the transition must precede work immediately; callers
+    /// that batch barriers use HostList::move_texture instead.
+    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if let Some(barrier) = self.move_texture(copy, wanted) {
+            // SAFETY: an open list and a live texture held by the list's states.
             unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
     }
