@@ -125,7 +125,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
 }
 
 /// Writes what was noted.
-fn flush() {
+pub(crate) fn flush() {
     let Some(Some(book)) = BOOK.get() else { return };
     let (dir, new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
