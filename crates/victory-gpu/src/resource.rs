@@ -3828,11 +3828,6 @@ fn placed_textures_map() -> &'static std::sync::RwLock<PlacedTextureMap> {
     MAP.get_or_init(|| std::sync::RwLock::new(PlacedTextureMap::default()))
 }
 
-#[cfg(windows)]
-fn views_fast_key_on() -> bool {
-    crate::live_off!(crate::switch::LiveFlag::ViewsFastKey, "VICTORY_VIEWS_FAST_KEY")
-}
-
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
 #[cfg(windows)]
