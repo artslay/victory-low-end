@@ -206,6 +206,11 @@ enum Blob {
 }
 
 impl Blob {
+    #[cfg(test)]
+    fn of(dir: &std::path::Path) -> Blob {
+        Self::of_names(dir, LIBRARY_FILE, NEXT_FILE)
+    }
+
     fn of_names(dir: &std::path::Path, file: &str, next_file: &str) -> Blob {
         let path = dir.join(file);
         let next = dir.join(next_file);
@@ -726,6 +731,11 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
+#[cfg(test)]
+fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
+    replace_library_named(dir, tmp, LIBRARY_FILE, NEXT_FILE)
+}
+
 fn replace_library_named(
     dir: &std::path::Path,
     tmp: &std::path::Path,
