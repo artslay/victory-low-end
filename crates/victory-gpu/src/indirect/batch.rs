@@ -115,17 +115,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
-            // The console supplies only X for mesh dispatches.
-            // The console supplies only X for mesh dispatches.
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
+            // The console supplies only X for mesh dispatches (e.g. (1593, 0, 0)
+            // for terrain/sand tessellation; Y and Z are unused/zero).
+            uint x = record[0];
+            if (x <= 65535u) {
+                asked = x;
+                uint gx = (kind == 11) ? min(x, job.w >> 16) : x;
+                if (kind == 11 && gx == 0u) {
+                    record[0] = 0u;
+                    record[1] = 0u;
+                    record[2] = 0u;
+                } else {
+                    record[0] = gx;
+                    record[1] = 1u;
+                    record[2] = 1u;
+                    cost = gx * 128u;
+                }
             } else {
-                record[1] = 1;
-                record[2] = 1;
+                record[0] = 0u;
+                record[1] = 0u;
+                record[2] = 0u;
             }
-            } else {
-            cost = record[0] * 128u;
         }
         cost *= job.x >> 16;
     }
