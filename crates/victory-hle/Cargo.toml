@@ -53,6 +53,9 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics"]
+clobber-diagnostics = ["victory-gpu/clobber-diagnostics"]
+framegen = ["victory-gpu/framegen"]
+title-timing = ["victory-gpu/title-timing"]
 
 [lints]
 workspace = true
