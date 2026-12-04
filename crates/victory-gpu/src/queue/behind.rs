@@ -1,7 +1,7 @@
 //! Submissions prepared and sent by a thread of ours, in order, instead of by
 //! the thread of the title that submits them (`VICTORY_ASYNC_SUBMIT=1`).
 //!
-//! The idea and the argument are fxceless/victory-fork's, commit f85101b6
+//! The idea and the argument are upstream's, commit f85101b6
 //! (GPL-3.0-or-later, as this): a profile had the title's render thread inside
 //! `queue::execute` for 202 of 292 ms of a frame while its recording threads
 //! and the card stood idle, and the title does nothing with the result of that
@@ -57,11 +57,6 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
-    /// Diagnostic (`VICTORY_LANE_WHY`): the part of [`WHY`] the line's idle
-    /// time goes to while it stands at `ask`; `None`: it is met.
-    fn cause(ask: &Self::Ask) -> Option<usize> {
-        (!Self::met(ask)).then_some(AT_NOTHING)
-    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -140,8 +135,6 @@ struct State<W> {
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
     floors: Vec<(usize, u64)>,
-    /// What asked for the last look (`crate::titletime`'s `WOKEN_*`).
-    woken: u8,
 }
 
 impl<W> State<W> {
@@ -178,7 +171,6 @@ impl<W: Work> Lane<W> {
                 presents: 0,
                 runs: 0,
                 floors: Vec::new(),
-                woken: 0,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -206,7 +198,6 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
-        state.woken = crate::titletime::WOKEN_PUT;
         drop(state);
         self.work.notify_one();
     }
@@ -222,7 +213,6 @@ impl<W: Work> Lane<W> {
             now();
         }
         state.asked += 1;
-        state.woken = crate::titletime::WOKEN_PUT;
         drop(state);
         self.work.notify_one();
     }
@@ -234,7 +224,6 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
-        state.woken = crate::titletime::WOKEN_WAKE;
         drop(state);
         self.work.notify_one();
     }
@@ -251,7 +240,6 @@ impl<W: Work> Lane<W> {
         }
         state.asked += 1;
         let ticket = state.asked;
-        state.woken = crate::titletime::WOKEN_DRAIN;
         self.work.notify_one();
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -275,52 +263,11 @@ impl<W: Work> Lane<W> {
         }
     }
 
-    /// With nothing asked for (else `None`), the part of [`WHY`] this thread's
-    /// idle time goes to now: lists not translated if a head stands at them,
-    /// else what the oldest head not met stands at. (A value or a fence not
-    /// met is mostly what the work behind another queue's lists will write:
-    /// the lists are what is waited for, whichever head is older. Tested
-    /// outside the lock, as [`Lane::step`] does.)
-    fn standing(&self) -> Option<usize> {
-        let asks: Vec<W::Ask> = {
-            let state = self.lock();
-            if state.asked != state.served {
-                return None;
-            }
-            if state.items.is_empty() {
-                return Some(EMPTY);
-            }
-            let mut queues: Vec<usize> = Vec::new();
-            let mut heads: Vec<&Entry<W>> = Vec::new();
-            for e in &state.items {
-                if !queues.contains(&e.queue) {
-                    queues.push(e.queue);
-                    heads.push(e);
-                }
-            }
-            heads.iter().filter_map(|e| e.what.ask()).collect()
-        };
-        let causes: Vec<usize> = asks.iter().filter_map(W::cause).collect();
-        let lists = causes.iter().find(|c| matches!(**c, LISTS_QUEUED | LISTS_TRANSLATED));
-        Some(lists.or(causes.first()).copied().unwrap_or(AT_NOTHING))
-    }
-
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
-        let why = crate::list::thin::why();
-        let mut cycles = 0;
         loop {
-            // (Every wake, the one each millisecond too, comes by here: a
-            // stretch that changes cause is split.)
-            let standing = why.then(|| (Instant::now(), self.standing()));
             let (asked, limit) = {
                 let mut state = self.lock();
-                // `VICTORY_TITLE_TIME`: how long this thread is idle, with
-                // the line empty (it waits for the title) or standing at a
-                // wait (for the card, or a value), and what ends it.
-                let idle = (state.asked == state.served).then(crate::titletime::now).flatten();
-                let empty = state.items.is_empty();
-                let mut looked = false;
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -331,35 +278,13 @@ impl<W: Work> Lane<W> {
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
-                            looked = true;
                             break;
                         }
                     }
                 }
-                if let Some(idle) = idle {
-                    let why = if looked { crate::titletime::WOKEN_LOOK } else { state.woken };
-                    crate::titletime::lane_idle(idle.elapsed().as_nanos() as u64, empty, why);
-                }
-                if let Some((began, Some(cause))) = standing {
-                    WHY[cause].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-                }
                 (state.asked, state.next)
             };
-            let working = crate::titletime::now();
-            // (Counted step by step, as `go` is: the line is made in a
-            // present's step, in the middle of a look.)
-            let mut looking = why.then(Instant::now);
-            self.look(limit, || {
-                if let Some(looking) = &mut looking {
-                    let (now, ran) = (Instant::now(), crate::list::thin::thread_cycles());
-                    WHY[LOOKING].fetch_add(now.duration_since(*looking).as_nanos() as u64, Relaxed);
-                    WHY[THREAD_CYCLES].fetch_add(ran - cycles, Relaxed);
-                    (*looking, cycles) = (now, ran);
-                }
-            });
-            if let Some(working) = working {
-                crate::titletime::lane_worked(working.elapsed().as_nanos() as u64);
-            }
+            self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -367,14 +292,9 @@ impl<W: Work> Lane<W> {
         }
     }
 
-    /// Does what is free to run of the entries before number `limit`; `each`
-    /// is called behind each step.
-    pub(super) fn look(&self, limit: u64, mut each: impl FnMut()) {
-        while {
-            let more = self.step(limit);
-            each();
-            more
-        } {}
+    /// Does what is free to run of the entries before number `limit`.
+    pub(super) fn look(&self, limit: u64) {
+        while self.step(limit) {}
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -524,24 +444,27 @@ enum Job {
     Wait(usize, u64),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
-    /// A submission, or a part of one: the lists' host sides and the order
-    /// they run in.
-    Run(usize, Vec<crate::list::Detached>, Vec<usize>),
+    /// A submission, or a part of one: the lists' host sides, the order
+    /// they run in, and the heap-sync stamp captured at enqueue.
+    Run(usize, Vec<crate::list::Detached>, Vec<usize>, u64),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
-    /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    /// the parts of it are known when they are. Carries the enqueue heap-sync
+    /// stamp so unfolded runs inherit it.
+    Lists(usize, Recordings, u64),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
-    /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    /// begin in the order, the signals given behind them, and the combined
+    /// heap-sync stamp (`merge_stamp`, where `0` dominates to force a fresh
+    /// round whenever any joined part is unstamped).
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>, u64),
     /// A signal of the queue's.
     Signal(usize, u64),
-    /// A frame is shown: its planes, bottom first (none: nothing to show).
-    Present(Vec<Plane>, super::Shown),
+    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    Present(
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        super::Shown,
+    ),
 }
-
-/// A plane of a present in the line: the texture, the state its lists leave
-/// it in, and the part of it that is shown (`None`: all of it).
-pub(super) type Plane = (std::sync::Arc<crate::resource::HostTexture>, u32, Option<[u32; 4]>);
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
 // in the line and then, once it is taken out, by our thread alone (the flights
@@ -561,7 +484,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -571,11 +494,11 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, stamp) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        let jobs = jobs_of(queue as This, &lists, stamp);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -595,13 +518,21 @@ impl Work for Job {
     }
 
     fn mark_later() -> u64 {
-        // (Asked for now: the round runs while the lane does what is before
-        // the part behind the wait.)
-        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
+        // (Asked for now when `port_journal` is on: the round runs while the
+        // lane does what is before the part behind the wait. Otherwise capture
+        // the current `SyncRounds` stamp so any queued submission behind a
+        // fence or memory-value wait still waits for a round begun after the
+        // wait was met.)
+        if crate::port_journal::on() {
+            crate::descriptor::round_after_now()
+        } else {
+            crate::descriptor::heap_sync_stamp()
+        }
     }
 
     fn raises(&self) -> bool {
-        // (Without the switch no mark is taken: the memory is not read.)
+        // Without `port_journal`, treat every wait conservatively without
+        // re-reading title memory.
         if !crate::port_journal::on() {
             return true;
         }
@@ -612,7 +543,14 @@ impl Work for Job {
     }
 
     fn marked(&mut self, mark: u64) {
-        crate::port_journal::set_mark(mark);
+        if crate::port_journal::on() {
+            crate::port_journal::set_mark(mark);
+        } else if mark > 0 {
+            match self {
+                Job::Run(.., stamp) | Job::Joined(.., stamp) if *stamp > 0 => *stamp = (*stamp).max(mark),
+                _ => {}
+            }
+        }
     }
 
     fn met(ask: &Ask) -> bool {
@@ -620,17 +558,6 @@ impl Work for Job {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
-        }
-    }
-
-    fn cause(ask: &Ask) -> Option<usize> {
-        match ask {
-            Ask::Wait(..) => (!Self::met(ask)).then_some(AT_FENCE),
-            // (Not `super::value_met`, which may settle flights: that would
-            // wait for the card here and change what is measured.)
-            Ask::Value(wait) => (!wait.met()).then_some(AT_VALUE),
-            Ask::Lists(recordings) => (!Self::met(ask))
-                .then(|| if crate::list::thin::any_queued(recordings) { LISTS_QUEUED } else { LISTS_TRANSLATED }),
         }
     }
 
@@ -649,8 +576,8 @@ impl Work for Job {
         }
         // Nothing but waits and signals that a submission may follow.
         let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals) => (1 + parts.len(), (&*lists, &*order), &signals[..]),
+            Job::Run(_, lists, order, _) => (1, (&*lists, &*order), &[][..]),
+            Job::Joined(_, lists, order, parts, signals, _) => (1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
@@ -669,7 +596,7 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
+            Job::Run(_, more, order, _) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
                 if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
                     return Err(next);
@@ -678,9 +605,9 @@ impl Work for Job {
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
+        let (queue, mut lists, mut order, mut parts, mut signals, mut stamp) = match taken {
+            Job::Run(queue, lists, order, stamp) => (queue, lists, order, Vec::new(), Vec::new(), stamp),
+            Job::Joined(queue, lists, order, parts, signals, stamp) => (queue, lists, order, parts, signals, stamp),
             other => {
                 *self = other;
                 return Err(next);
@@ -688,21 +615,21 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(_, more, then) => {
+            Job::Run(_, more, then, next_stamp) => {
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
+                stamp = merge_stamp(stamp, next_stamp);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
             Job::Signal(fence, value) => signals.push((fence, value)),
             _ => {}
         }
-        *self = Job::Joined(queue, lists, order, parts, signals);
+        *self = Job::Joined(queue, lists, order, parts, signals, stamp);
         Ok(run)
     }
 
     fn go(self, forced: bool) {
-        let cycles = crate::list::thin::why().then(crate::list::thin::thread_cycles);
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
@@ -721,24 +648,24 @@ impl Work for Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
-            Job::Run(queue, lists, order) => {
+            Job::Run(queue, lists, order, stamp) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 match crate::host::host() {
-                    Some(host) => host.execute_late(lists, order),
+                    Some(host) => host.execute_parts_stamped(lists, order, &[], (stamp > 0).then_some(stamp)),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts, signals, stamp) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
                 match crate::host::host() {
-                    Some(host) => host.execute_parts(lists, order, &parts),
+                    Some(host) => host.execute_parts_stamped(lists, order, &parts, (stamp > 0).then_some(stamp)),
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)
@@ -754,22 +681,16 @@ impl Work for Job {
                     crate::fence::set(fence as This, value);
                 }
             }
-            Job::Present(planes, shown) => {
-                // (Where its lists were not translated when the title
-                // presented: the state they left it in.)
-                let state = |texture: &crate::resource::HostTexture, state: u32| {
-                    if state == u32::MAX { texture.state.load(Relaxed) } else { state }
-                };
-                match &planes[..] {
-                    [] => {}
-                    [(texture, at, _)] => super::show(&texture.texture, state(texture, *at), shown),
-                    // Several (Series S: the world and the interface):
-                    // composed, as outside the line.
-                    several => {
-                        let all: Vec<crate::host::Shown> =
-                            several.iter().map(|(texture, at, part)| (&texture.texture, state(texture, *at), *part)).collect();
-                        super::show_planes(&all, shown);
-                    }
+            Job::Present(texture, overlay, shown) => {
+                if let Some((texture, state)) = texture {
+                    // (Where its lists were not translated when the title
+                    // presented: the state they left it in.)
+                    let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
+                    let over = overlay.as_ref().map(|(ov, ov_state)| {
+                        let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
+                        (&ov.texture, st)
+                    });
+                    super::show_planes(&texture.texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -777,9 +698,6 @@ impl Work for Job {
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        if let Some(cycles) = cycles {
-            WHY[GO_CYCLES].fetch_add(crate::list::thin::thread_cycles() - cycles, Relaxed);
-        }
     }
 }
 
@@ -807,74 +725,6 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
-
-/// With `VICTORY_LANE_WHY=1`, since the last line: the nanoseconds our thread
-/// was idle, by [`Lane::standing`] (nothing not met any more when it was
-/// looked at, the line empty, lists one of which no thread has taken up,
-/// lists being translated, a memory value, a fence), the nanoseconds in looks
-/// ([`Lane::step`]), and the cycles the thread ran in [`Work::go`] and in all.
-/// (Idle at a value: one no flight in the air will write. Waiting for a
-/// flight that may write it is done in the look.)
-static WHY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
-const AT_NOTHING: usize = 0;
-const EMPTY: usize = 1;
-const LISTS_QUEUED: usize = 2;
-const LISTS_TRANSLATED: usize = 3;
-const AT_VALUE: usize = 4;
-const AT_FENCE: usize = 5;
-const LOOKING: usize = 6;
-const GO_CYCLES: usize = 7;
-const THREAD_CYCLES: usize = 8;
-
-/// The process's processor time so far (user and kernel), in microseconds.
-fn process_micros() -> u64 {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: our own process and four valid out pointers.
-    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
-    [kernel, user].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10).sum()
-}
-
-/// The line of `VICTORY_LANE_WHY`; `worked`: [`BUSY`] of it, in milliseconds
-/// a frame.
-fn why_line(frames: f64, worked: f64) {
-    static LAST: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
-    let s: Vec<f64> = WHY.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
-    let [thin_cycles, thin_ns] = crate::list::thin::why_taken();
-    // SAFETY: only reads the time stamp.
-    let now = (Instant::now(), unsafe { std::arch::x86_64::_rdtsc() }, process_micros());
-    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
-    // (The first time there is no time stamp to get the rate from.)
-    let Some(last) = last else { return };
-    let micros = now.0.duration_since(last.0).as_micros() as f64;
-    let cycles_a_ms = (now.1 - last.1) as f64 / micros * 1000.0;
-    let ms = |i: usize| s[i] / 1e6 / frames;
-    let on_cpu = |cycles: f64| cycles / cycles_a_ms / frames;
-    tracing::info!(
-        "lane why, per frame (VICTORY_LANE_WHY): idle: line empty {:.1} ms / at lists not translated {:.1} ms (queued {:.1}, being \
-         translated {:.1}) / at a memory value no flight in the air will write {:.1} ms / at a fence {:.1} ms / met since the \
-         look {:.1} ms; look() {:.1} ms wall (waits for the card in it); \
-         worked {:.1} ms on-CPU (of {:.1} ms wall); thread {:.1} ms on-CPU; thin {:.1} ms on-CPU (of {:.1} ms wall, all threads); \
-         process CPU {:.1} of {}",
-        ms(EMPTY),
-        ms(LISTS_QUEUED) + ms(LISTS_TRANSLATED),
-        ms(LISTS_QUEUED),
-        ms(LISTS_TRANSLATED),
-        ms(AT_VALUE),
-        ms(AT_FENCE),
-        ms(AT_NOTHING),
-        ms(LOOKING),
-        on_cpu(s[GO_CYCLES]),
-        worked,
-        on_cpu(s[THREAD_CYCLES]),
-        on_cpu(thin_cycles),
-        thin_ns / 1e6 / frames,
-        (now.2 - last.2) as f64 / micros,
-        std::thread::available_parallelism().map_or(0, |n| n.get())
-    );
-}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -936,7 +786,6 @@ fn started() -> bool {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("victory-submit");
-            crate::cores::take_core_for_submit();
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
@@ -994,6 +843,7 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
+    let stamp = crate::descriptor::heap_sync_stamp();
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
@@ -1002,11 +852,11 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        LANE.push(queue, [Job::Lists(queue, recordings, stamp)]);
         room(before + 1);
         return;
     }
-    let jobs = jobs_of(this, lists);
+    let jobs = jobs_of(this, lists, stamp);
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
@@ -1026,8 +876,15 @@ fn room(queued: u64) {
     }
 }
 
+/// Combines enqueue heap-sync stamps when joining two submissions: `0` means
+/// unstamped (must request a fresh round at preparation) and dominates any
+/// stamped part.
+fn merge_stamp(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a.max(b) }
+}
+
 /// What a submission of `lists` is in the line.
-fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+fn jobs_of(this: This, lists: &[This], stamp: u64) -> Vec<Job> {
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
@@ -1049,12 +906,19 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
-        jobs.push(Job::Run(queue, taken, order));
+        jobs.push(Job::Run(queue, taken, order, stamp));
     }
     if first < lists.len() {
+        // Parts behind a memory-value wait may depend on descriptor records
+        // written after `submit` (before that wait is met), so they and every
+        // subsequent part stay unstamped (`0` -> fresh round at preparation).
+        let mut after_wait = false;
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+            if !waits.is_empty() {
+                after_wait = true;
+            }
             jobs.extend(waits.into_iter().map(Job::Value));
-            jobs.push(Job::Run(queue, taken, order));
+            jobs.push(Job::Run(queue, taken, order, if after_wait { 0 } else { stamp }));
         }
     }
     jobs
@@ -1078,12 +942,25 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
-/// A present on queue `this` of `planes`, each in the state the lists
-/// recorded so far leave it in.
-pub(super) fn present(this: This, planes: Vec<Plane>, shown: super::Shown) {
+/// Queue `this` stands until `wait` is met (page mappings a thread of ours
+/// makes, `super::maps_aside`): nothing if it has nothing in the line and the
+/// wait is met already.
+#[cfg(windows)]
+pub(super) fn value_wait(this: This, wait: crate::list::ValueWait) {
+    LANE.push_behind(this as usize, !wait.met(), Job::Value(wait), || {});
+}
+
+/// A present on queue `this` of `texture`, in the state the lists recorded so
+/// far leave it in.
+pub(super) fn present(
+    this: This,
+    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    shown: super::Shown,
+) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
-    LANE.push(this as usize, [Job::Present(planes, shown)]);
+    LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
@@ -1111,9 +988,6 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
-    if crate::list::thin::why() {
-        why_line(frames, ms(BUSY));
-    }
 }
 
 #[cfg(test)]
@@ -1146,15 +1020,6 @@ mod tests {
         }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
-        }
-        /// (A wait for 1 stands for one at a memory value, one for 3 for one
-        /// at lists.)
-        fn cause(ask: &(usize, u64)) -> Option<usize> {
-            (!T::met(ask)).then_some(match ask.1 {
-                1 => AT_VALUE,
-                3 => LISTS_TRANSLATED,
-                _ => AT_FENCE,
-            })
         }
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
@@ -1286,46 +1151,7 @@ mod tests {
 
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
-        lane.look(limit, || ());
-    }
-
-    /// The line's idle time goes to what the oldest head not met stands at,
-    /// to lists first whichever head is older, and to nothing while a look is
-    /// asked for.
-    #[test]
-    fn idle_time_goes_to_lists_then_the_oldest_head_not_met() {
-        let lane = Lane::new();
-        let log: Log = Default::default();
-        let (f, g) = (fence(), fence());
-        assert_eq!(lane.standing(), Some(EMPTY));
-        // (Queue 1 stands at its first wait, not at the one behind it.)
-        lane.push(1, [T::Wait(f, 1), T::Wait(f, 9)]);
-        lane.push(2, [T::Wait(g, 2), T::Run("run", log.clone())]);
-        assert_eq!(lane.standing(), None, "not looked at yet");
-        let looked = || {
-            look(&lane);
-            let mut state = lane.lock();
-            state.served = state.asked;
-        };
-        looked();
-        assert_eq!(lane.standing(), Some(AT_VALUE));
-        // Met, not looked at yet: the next oldest, then nothing.
-        crate::fence::set(f as This, 1);
-        assert_eq!(lane.standing(), Some(AT_FENCE));
-        crate::fence::set(g as This, 2);
-        assert_eq!(lane.standing(), Some(AT_NOTHING));
-        looked();
-        assert_eq!(lane.standing(), Some(AT_FENCE), "the second wait of queue 1");
-        // A younger head stands at lists: what the older one waits for may be
-        // behind them.
-        lane.push(2, [T::Wait(g, 3)]);
-        looked();
-        assert_eq!(lane.standing(), Some(LISTS_TRANSLATED));
-        crate::fence::set(g as This, 3);
-        assert_eq!(lane.standing(), Some(AT_FENCE));
-        crate::fence::set(f as This, 9);
-        looked();
-        assert_eq!(lane.standing(), Some(EMPTY));
+        lane.look(limit);
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only
@@ -1365,7 +1191,7 @@ mod tests {
         // What came after the look was asked for is not touched.
         let limit = lane.lock().next;
         lane.push(1, [part("later")]);
-        lane.look(limit, || ());
+        lane.look(limit);
         assert_eq!(
             *log.lock().unwrap(),
             ["a+b+c", "other queue+behind a's signal", "d", "held", "present", "next frame"],
@@ -1451,5 +1277,14 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn merge_stamp_preserves_unstamped_parts() {
+        assert_eq!(merge_stamp(3, 5), 5);
+        assert_eq!(merge_stamp(7, 2), 7);
+        assert_eq!(merge_stamp(0, 5), 0);
+        assert_eq!(merge_stamp(5, 0), 0);
+        assert_eq!(merge_stamp(0, 0), 0);
     }
 }
