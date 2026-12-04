@@ -28,7 +28,7 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
-#[cfg(all(windows, feature = "clobber-diagnostics"))]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub mod clobber;
 #[cfg(windows)]
 mod copy_census;
@@ -58,7 +58,7 @@ mod ledger;
 mod host;
 #[cfg(windows)]
 mod igpu_fg;
-#[cfg(all(windows, feature = "framegen"))]
+#[cfg(windows)]
 mod framegen;
 #[cfg(windows)]
 mod indirect;
@@ -120,7 +120,7 @@ mod switch;
 mod ab;
 #[cfg(windows)]
 mod tdr;
-#[cfg(all(windows, feature = "title-timing"))]
+#[cfg(windows)]
 pub mod titletime;
 #[cfg(windows)]
 mod texture;
