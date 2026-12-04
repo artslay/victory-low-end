@@ -23,6 +23,9 @@
 //! it only while it paces: after ten frames in a row of at most 100 ms, and
 //! with the next present more than 2 ms away.
 
+#![allow(dead_code)]
+// The bridge is opt-in and its provider lifecycle is driven by an external frame-generation DLL.
+
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
