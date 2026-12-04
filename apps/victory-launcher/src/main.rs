@@ -431,7 +431,7 @@ mod app {
         if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { return None; }
 
         let mut private_bytes = None;
-        let process = unsafe { OpenProcess(0x1000, 0, pid) };
+        let process = unsafe { OpenProcess(0x0410, 0, pid) };
         if !process.is_null() {
             let mut counters: ProcessMemoryCountersEx = unsafe { zeroed() };
             counters.cb = size_of::<ProcessMemoryCountersEx>() as u32;
@@ -446,9 +446,6 @@ mod app {
             reasons.push(format!("свободно RAM {:.2} GiB", status.avail_phys as f64 / GIB as f64));
         }
         if status.memory_load >= 95 { reasons.push(format!("занято физической памяти {}%", status.memory_load)); }
-        if status.avail_page_file < 1024 * 1024 * 1024 {
-            reasons.push(format!("свободно commit/pagefile {:.2} GiB", status.avail_page_file as f64 / GIB as f64));
-        }
         if let Some(bytes) = private_bytes && bytes > 27 * GIB {
             reasons.push(format!("private bytes процесса {:.2} GiB", bytes as f64 / GIB as f64));
         }
