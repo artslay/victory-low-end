@@ -408,52 +408,6 @@ pub(crate) fn note_read_depth(resource: crate::object::This) {
     }
 }
 
-/// With `VICTORY_DUMP_PED_TEXTURES=1` as well: the textures the title fills
-/// that a pixel program of its characters' G-buffer pass (`PS_DeferredPed*`)
-/// reads through a table, saved like targets (block-compressed ones as
-/// their level-0 blocks, `.bin`, which `scripts/bc-png.mjs` turns into
-/// pictures). Each is logged once with the title address it was placed at:
-/// a frame's ops lines name placed views by address, the files by resource.
-/// Whether the guard's arm, which shows a normal map's flat blue, samples a
-/// colour texture that holds a normal map (its bytes) or a normal map (the
-/// view), is told by these.
-pub(crate) fn note_ped_read(resource: crate::object::This, placed_at: Option<u64>) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| crate::switch::on("VICTORY_DUMP_PED_TEXTURES"))
-        || resource.is_null()
-        || !dump_on()
-    {
-        return;
-    }
-    let frame = crate::queue::presented() + 1;
-    if !listed(frame) {
-        return;
-    }
-    let Some(copy) = crate::resource::host_copy(resource).filter(|t| t.flags() & 0x7 == 0) else {
-        return;
-    };
-    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    // (A frame's characters read a few hundred; more is something else.)
-    if targets.len() >= 1500 || targets.iter().any(|&(r, _)| r == resource as usize) {
-        return;
-    }
-    // SAFETY: a live resource.
-    let d = unsafe { copy.texture.GetDesc() };
-    tracing::info!(
-        frame,
-        index = targets.len(),
-        ?resource,
-        address = format_args!("{:#x}", placed_at.unwrap_or(0)),
-        width = d.Width,
-        height = d.Height,
-        format = d.Format.0,
-        levels = d.MipLevels,
-        title_level_of_level_0 = copy.base,
-        "a texture a character's G-buffer draw samples (saved with the frame's targets)"
-    );
-    targets.push((resource as usize, copy));
-}
-
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
