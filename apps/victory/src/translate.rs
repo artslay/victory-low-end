@@ -157,6 +157,7 @@ struct Checks {
 /// made on the GPU. A run of the title then finds them there instead of
 /// translating each at its first use.
 pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()> {
+    apply_host_settings();
     // `--warm all`: every container found, whatever its hash.
     let all = file.as_os_str() == "all";
     let mut wanted: HashSet<String> = HashSet::new();
@@ -233,6 +234,35 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     Ok(())
 }
 
+/// Applies the device facts supplied by the launcher to every offline
+/// translation path. Without this, precompile would write cache entries for
+/// generic defaults and the runtime would immediately retranslate them.
+fn apply_host_settings() {
+    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.trim().parse().ok()) {
+        victory_shader::emit::set_host_max_wave(n);
+    }
+    if let Some(n) = std::env::var("VICTORY_HOST_MIN_WAVE").ok().and_then(|v| v.trim().parse().ok()) {
+        victory_shader::emit::set_host_min_wave(n);
+    }
+    victory_shader::emit::set_host_rdna(
+        std::env::var("VICTORY_HOST_RDNA").is_ok_and(|v| matches!(v.trim(), "1" | "true")),
+    );
+    if let Some(on) = std::env::var("VICTORY_EMULATE_MESH").ok().and_then(|v| parse_host_bool(&v)) {
+        victory_shader::emit::set_emulate_mesh(on);
+    }
+    if let Some(on) = std::env::var("VICTORY_HOST_BARYCENTRICS").ok().and_then(|v| parse_host_bool(&v)) {
+        victory_shader::emit::set_barycentrics_supported(on);
+    }
+}
+
+fn parse_host_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -245,13 +275,7 @@ pub fn run(
         victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
     let paths = crate::default_paths(paths)?;
-    // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
-        victory_shader::emit::set_host_max_wave(n);
-    }
-    // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
-    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    apply_host_settings();
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -395,6 +419,7 @@ pub fn run(
 
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    apply_host_settings();
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
