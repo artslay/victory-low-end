@@ -2032,6 +2032,21 @@ impl HostHeap {
                     })
             }
         };
+        let log_heap_failure = |error: &windows::core::Error, requested: u32| {
+            let [local_budget, local_used, shared_budget, shared_used] =
+                host.video_memory().unwrap_or_default();
+            tracing::error!(
+                error = %error,
+                sampler,
+                title_descriptors = count,
+                requested_descriptors = requested,
+                local_budget_mb = local_budget >> 20,
+                local_usage_mb = local_used >> 20,
+                shared_budget_mb = shared_budget >> 20,
+                shared_usage_mb = shared_used >> 20,
+                "host shader-visible descriptor heap creation failed"
+            );
+        };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the dynamic ones, then null up to and with that slot.
@@ -2054,7 +2069,7 @@ impl HostHeap {
             match make(SAMPLERS) {
                 Ok(heap) => (heap, fitted, SAMPLERS),
                 Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    log_heap_failure(&e, SAMPLERS);
                     return None;
                 }
             }
@@ -2062,7 +2077,7 @@ impl HostHeap {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    log_heap_failure(&e, count + extra);
                     return None;
                 }
             }
@@ -2079,7 +2094,7 @@ impl HostHeap {
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
-                    tracing::warn!(error = %e, count, size, "no host view heap");
+                    log_heap_failure(&e, size);
                     return None;
                 }
             }
