@@ -38,6 +38,9 @@
 //!   [`LINES`]); a landing by another view put the same; the memory is in
 //!   place for the card too, or a lock was busy ([`crate::shadow::live_in`]).
 
+#![allow(dead_code)]
+// This forensic probe is an opt-in hook set; call sites are added only when a specific memory-landing path is instrumented.
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, OnceLock};
