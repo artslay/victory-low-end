@@ -302,17 +302,36 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
     out
 }
 
-/// Where the card's byte, title memory's and the one `held` all differ, the
-/// card's goes into `held`: a [`merge`] then leaves the title's. How many.
-///
-/// The card's and not the title's, nor left: `held` is what the card has, as
-/// for a byte landed and written by the title afterwards. The next refresh
-/// finds title memory different and sends it up; left as it was, a title
-/// that writes the old value again would look as if it had written nothing,
-/// and the card's older byte would land over it.
-///
-/// (`held` is what was fetched, and that is what the card has but for a torn
-/// fetch, `VICTORY_FETCH_CHECK` off or the piece suspect: then, as with a
+/// Test-only reference implementation of the byte-preservation rule.
+#[cfg(test)]
+fn keep_title_bytes(title: &[u8], card: &[u8], held: &mut [u8]) -> u64 {
+    let mut kept = 0;
+    for ((held, &card), &title) in held.iter_mut().zip(card).zip(title) {
+        if card != *held && title != *held && title != card {
+            *held = card;
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// Test-only pointer implementation exercised against absent title memory.
+#[cfg(test)]
+pub(crate) unsafe fn keep_title(title: *const u8, now: *const u8, held: *mut u8, len: usize) -> u64 {
+    // SAFETY: the caller's test arrays cover the requested byte range.
+    unsafe {
+        if !differ(now, held, len) {
+            return 0;
+        }
+        let (mut card, mut there) = ([0u8; 4096], [0u8; 4096]);
+        std::ptr::copy_nonoverlapping(now, card[..len].as_mut_ptr(), len);
+        if !copy(there.as_mut_ptr(), title, len) {
+            return 0;
+        }
+        keep_title_bytes(&there[..len], &card[..len], std::slice::from_raw_parts_mut(held, len))
+    }
+}
+
 /// Whether the `len` bytes at `a` and `b` differ.
 ///
 /// # Safety
