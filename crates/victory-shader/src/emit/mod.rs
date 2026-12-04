@@ -1120,7 +1120,7 @@ fn lds_lockstep(
     }
 }
 
-fn emit(
+pub fn emit(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
