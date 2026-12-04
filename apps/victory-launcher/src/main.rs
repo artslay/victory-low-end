@@ -517,6 +517,7 @@ mod app {
                 set_text(state.status, &format!("Компиляция шейдеров запущена (PID {pid})"));
                 append_log(state, &format!("Shader precompile: {}", game.display()));
                 append_log(state, &format!("Cache: {}", cache.display()));
+                append_log(state, "Host caps: AMD RDNA1, wave lanes 32..64, software mesh fallback");
                 append_log(state, &format!("Журнал компиляции: {}", log_path.display()));
             }
             Err(e) => { error_box(state.hwnd, &format!("Не удалось запустить компиляцию шейдеров: {e}")); append_log(state, &format!("Ошибка shader precompile: {e}")); }
