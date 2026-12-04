@@ -57,6 +57,8 @@ mod host;
 #[cfg(windows)]
 mod igpu_fg;
 #[cfg(windows)]
+mod framegen;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod masked;
