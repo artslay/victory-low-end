@@ -71,6 +71,38 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Adds a reference only while the object is still alive.
+///
+/// Lookup tables can race the last release. A zero count means the allocation
+/// is being destroyed and must not be resurrected.
+pub(crate) fn try_add_ref(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: callers hold the owning table's lock while pinning an object
+    // found in that table. The entry is removed before the object is freed.
+    let object = unsafe { &*this };
+    let refs = &object.refs;
+    let mut current = refs.load(Ordering::Acquire);
+    loop {
+        if current == 0 {
+            return false;
+        }
+        let Some(next) = current.checked_add(1) else {
+            return false;
+        };
+        match refs.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
