@@ -1677,7 +1677,7 @@ fn view_bytes() -> bool {
 }
 
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
-/// its buffer has, or one of the view's own bytes ([`off_elements`]).
+/// its buffer has, or one of the view's own bytes ([`off_elements_reason`]).
 /// Probes once whether [`move_raw`] recognizes this GPU driver's non-shader-visible
 /// raw buffer SRV descriptor layout (works on RDNA 3/4; fails on Polaris RX 570/580/590
 /// and RDNA 2 where CPU descriptor handles point to driver structs).
