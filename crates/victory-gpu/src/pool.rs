@@ -1074,7 +1074,18 @@ pub(crate) unsafe fn texture(
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+            let [local_budget, local_used, shared_budget, shared_used] =
+                crate::host::host().and_then(|host| host.video_memory()).unwrap_or_default();
+            tracing::error!(
+                hresult = format_args!("{:#010x}", e.code().0 as u32),
+                error = %e,
+                requested_heap_bytes = block_size,
+                local_budget_mb = local_budget >> 20,
+                local_usage_mb = local_used >> 20,
+                shared_budget_mb = shared_budget >> 20,
+                shared_usage_mb = shared_used >> 20,
+                "D3D12 texture pool heap creation failed"
+            );
         }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
@@ -1116,7 +1127,8 @@ pub(crate) unsafe fn texture(
         }
         (Err(e), _) => {
             crate::residency::allocation_error(&e);
-            tracing::warn!(
+            tracing::error!(
+                hresult = format_args!("{:#010x}", e.code().0 as u32),
                 error = %e,
                 requested_bytes = info.SizeInBytes,
                 piece_bytes = piece.len,
