@@ -29,6 +29,7 @@ mod hooks;
 #[cfg(windows)]
 mod patch;
 pub mod prepare;
+pub mod resolution;
 pub(crate) mod publish;
 pub mod resolve;
 #[cfg(windows)]
