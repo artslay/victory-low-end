@@ -2,6 +2,7 @@
 //! what it cannot handle yet is tallied (decision 0003).
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -451,8 +452,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
+                                    if n.is_multiple_of(250) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        // The launcher tails this file while precompilation runs.
+                                        // Flush each progress record instead of waiting for stdout's buffer.
+                                        let _ = std::io::stdout().flush();
                                     }
                                 }
                                 Err(why) => {
