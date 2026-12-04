@@ -662,12 +662,23 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // SAFETY: checked non-null.
     let n = unsafe { *count };
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+        // The API is all-or-nothing. Do not leave the caller's requested
+        // count unchanged when arithmetic rejects it.
+        unsafe { count.write(0) };
+        tracing::warn!(requested_pages = n, "XMemAllocatePhysicalPages rejected an invalid page count");
         return 0;
     };
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
     // SAFETY: plain section creation.
+    let backing = if on_wine() { SEC_COMMIT } else { SEC_RESERVE };
+    tracing::info!(
+        requested_pages = n,
+        requested_bytes = size,
+        backing = if backing == SEC_COMMIT { "commit" } else { "reserve-on-touch" },
+        "XMemAllocatePhysicalPages begin"
+    );
     let handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -684,7 +695,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     };
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+        tracing::error!(
+            requested_pages = n,
+            requested_bytes = size,
+            win32_error = error.raw_os_error().unwrap_or_default(),
+            error = %error,
+            "XMemAllocatePhysicalPages failed"
+        );
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
@@ -704,8 +721,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
+    let Some(next_page) = n.checked_mul(FRAMES).and_then(|frames| table.next_page.checked_add(frames)) else {
+        drop(table);
+        drop(section);
+        unsafe { count.write(0) };
+        tracing::error!(requested_pages = n, requested_bytes = size, "XMemAllocatePhysicalPages page-number space exhausted");
+        return 0;
+    };
     let first = table.next_page;
-    table.next_page += n * FRAMES;
+    table.next_page = next_page;
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -720,6 +744,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    tracing::info!(
+        allocated_pages = n,
+        allocated_bytes = size,
+        first_page_number = first,
+        "XMemAllocatePhysicalPages complete"
+    );
     1
 }
 
