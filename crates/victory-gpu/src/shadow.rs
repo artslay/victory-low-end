@@ -7117,6 +7117,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// with which, under their locks: `each` may only look. False if one was
 /// busy, which is not waited for (diagnostics: `crate::clobber`).
 #[cfg(feature = "diagnostics")]
+#[allow(dead_code)] // Called by the optional clobber forensic probe when that hook is wired into the runtime.
 pub(crate) fn live_in(from: usize, to: usize, each: &mut dyn FnMut(&'static str, &Shadow)) -> bool {
     // One asking at a time, and one table: none is busy because of another asking.
     static ASKING: Mutex<()> = Mutex::new(());
