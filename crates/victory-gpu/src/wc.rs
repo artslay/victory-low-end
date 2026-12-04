@@ -1,228 +1,180 @@
-//! `VICTORY_WC_NO_BACK=1` (off by default): what shaders write into title
-//! memory the title asked for as write-combined is not copied back into it.
-//! The card's side keeps it, as a PC title keeps what its GPU writes: the
-//! console's CPU does not read such memory back (razda-dev's belorx_8 run:
-//! all 46 MB a frame of the copy-back went there). Such a range is not
-//! declared as written at all (no snapshot, no compare, no copy back); it is
-//! noted as the card's ([`crate::shadow::Shadow::card_owns`]) so that a
-//! refresh of a copy whose writes are not watched does not put the title's
-//! old bytes over it. Where the copy is watched, pages the CPU writes are
-//! still sent up: its newer bytes win, as they do today.
+//! Title memory the CPU reaches write-combined or uncached (the console's
+//! protection bits 0x400 and 0x200, which the runtime drops on the host).
 //!
-//! Ranges under `VICTORY_WC_NO_BACK_MIN_KB` (1024 by default) are copied
-//! back as before: the few results the title's CPU does read (the walls'
-//! culling, small read-outs) are small, and fxceless saw near-black
-//! cutscenes with no floor at all.
+//! On the console a title does not read such memory with the CPU (it is
+//! slow to read there): what shaders write into it is for the card. Here the
+//! relay still lands every flight's writes there (`crate::land`), looking
+//! through copies in the PC's memory and fetching card copies' pieces.
 //!
-//! Ported from razda-dev (4672385, `wc.rs`), without its stats of every
-//! copy by kind (`VICTORY_WC_STATS`), its census and `VICTORY_WC_KEEP_STORES`.
+//! Counted by default (the landing line); `VICTORY_SKIP_WC_LAND=1` leaves
+//! pieces wholly in such memory out of the landing (an experiment: a later
+//! refresh could send the title's stale bytes there up over what the card
+//! wrote, if the title's copy is not kept up to date by other means).
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-/// The console's protection bit for write-combined CPU access.
-const WRITE_COMBINED: u32 = 0x400;
+/// The console's protection bits: uncached, write-combined.
+const NOCACHE: u32 = 0x200;
+const WRITECOMBINE: u32 = 0x400;
 
-pub(crate) fn no_back() -> bool {
+/// Sorted, merged ranges: from, to.
+static RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Since the last landing line: bytes looked through in copies in the PC's
+/// memory, of them in such memory; bytes fetched from card copies, of them
+/// in such memory; bytes left out of landings; and bytes whose GPU compare
+/// passes were skipped.
+pub(crate) static BYTES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) const SCAN: usize = 0;
+pub(crate) const SCAN_WC: usize = 1;
+pub(crate) const FETCH: usize = 2;
+pub(crate) const FETCH_WC: usize = 3;
+pub(crate) const SKIPPED_SCAN: usize = 4;
+pub(crate) const SKIPPED_FETCH: usize = 5;
+pub(crate) const SKIPPED_COMPARE: usize = 6;
+
+/// `VICTORY_SKIP_WC_LAND=1`.
+pub(crate) fn skip_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("VICTORY_WC_NO_BACK: shaders' writes into write-combined title memory of {} KiB and more stay on the card", no_back_min() >> 10);
-        }
-        on
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_LAND").is_some_and(|v| v == "1"))
 }
 
-fn no_back_min() -> usize {
-    static MIN: OnceLock<usize> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1024) << 10
-    })
+/// Whether GPU compare/hash passes are also skipped for ranges whose 64 KiB
+/// pieces lie wholly in write-combined memory (`VICTORY_SKIP_WC_LAND=1` and
+/// `VICTORY_SKIP_WC_COMPARE` not `0`).
+pub(crate) fn skip_compare() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    skip_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_COMPARE").is_none_or(|v| v != "0"))
 }
 
-/// Declarations left to the card and their bytes; small ones kept and their
-/// bytes; bytes kept because the copy is not known to be watched, or is not
-/// in the card's memory; refreshes that left card ranges out (the memory
-/// not watched) and their bytes. Taken by [`line`].
-static SKIPPED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-/// A refresh left out `bytes` the card keeps, the memory not being watched.
-pub(crate) fn unwatched(bytes: u64) {
-    SKIPPED[6].fetch_add(1, Ordering::Relaxed);
-    SKIPPED[7].fetch_add(bytes, Ordering::Relaxed);
-}
-
-/// Whether shaders' writes to `[address, address + len)` stay on the card
-/// ([`no_back`]): the whole range lies in write-combined title memory and
-/// is not small, and its copy is in the card's memory (`carded`) and known
-/// to be write-watched (`watched`). Where the memory is not watched a
-/// refresh cannot tell what the CPU wrote, and would either put title
-/// memory's older bytes over the card's or never send the CPU's up; a copy
-/// in host memory holds what shaders wrote itself, and a refresh of a part
-/// the CPU wrote goes over it. Those are copied back as before.
-///
-/// Gives the part that stays on the card: the whole 64 KiB pages of the
-/// range. A refresh takes a page it holds only in part again every time,
-/// written or not (`Shadow::copy_stale`); with nothing copied back that
-/// would put title memory's old bytes over what shaders wrote at the ends.
-/// The caller declares the ends as before.
-pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool) -> Option<(usize, usize)> {
-    if !no_back() || len == 0 || !write_combined(address) || !write_combined(address + len - 1) {
-        return None;
-    }
-    let count = |i: usize, len: usize| {
-        SKIPPED[i].fetch_add(1, Ordering::Relaxed);
-        SKIPPED[i + 1].fetch_add(len as u64, Ordering::Relaxed);
-    };
-    let (from, to) = (address.next_multiple_of(crate::watch::PAGE), (address + len) / crate::watch::PAGE * crate::watch::PAGE);
-    if len < no_back_min() || from >= to {
-        count(2, len);
-        return None;
-    }
-    if !carded || !watched {
-        SKIPPED[if carded { 4 } else { 5 }].fetch_add(len as u64, Ordering::Relaxed);
-        return None;
-    }
-    count(0, to - from);
-    Some((from, to))
-}
-
-/// A set of disjoint `[start, end)` ranges, joined where they touch.
-#[derive(Default)]
-pub(crate) struct Ranges(BTreeMap<usize, usize>);
-
-impl Ranges {
-    pub(crate) fn add(&mut self, from: usize, to: usize) {
-        if from >= to {
-            return;
-        }
-        let (mut from, mut to) = (from, to);
-        // One that starts before and reaches `from` is joined.
-        if let Some((&s, &e)) = self.0.range(..=from).next_back()
-            && e >= from
-        {
-            if e >= to {
-                return;
-            }
-            from = s;
-        }
-        let inside: Vec<usize> = self.0.range(from..=to).map(|(&s, _)| s).collect();
-        for s in inside {
-            if let Some(e) = self.0.remove(&s) {
-                to = to.max(e);
-            }
-        }
-        self.0.insert(from, to);
-    }
-
-    /// The ranges that overlap `[from, to)`.
-    pub(crate) fn overlapping(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let first = self.0.range(..from).next_back().filter(|(_, e)| **e > from).map(|(&s, &e)| (s, e));
-        first.into_iter().chain(self.0.range(from..to).map(|(&s, &e)| (s, e)))
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// Start of a range -> (end, write-combined); ranges never overlap.
-fn ranges() -> &'static RwLock<BTreeMap<usize, (usize, bool)>> {
-    static RANGES: OnceLock<RwLock<BTreeMap<usize, (usize, bool)>>> = OnceLock::new();
-    RANGES.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
-
-/// The title asked for `[at, at + len)` with the console's `protect`
-/// (reserved, committed or allocated): the newest word on that range.
+/// The runtime gave the title `[at, at + len)` with the console's
+/// protection `protect`.
 pub fn title_memory_protection(at: usize, len: usize, protect: u32) {
-    if !no_back() || at == 0 || len == 0 {
+    if at == 0 || len == 0 || protect & (NOCACHE | WRITECOMBINE) == 0 {
         return;
     }
-    let mut map = ranges().write().unwrap_or_else(|e| e.into_inner());
-    insert(&mut map, at, at.saturating_add(len), protect & WRITE_COMBINED != 0);
-}
-
-/// Puts `[from, to)` as `wc`, cutting what it overlaps.
-fn insert(map: &mut BTreeMap<usize, (usize, bool)>, from: usize, to: usize, wc: bool) {
-    // A range that starts before `from` and reaches into it keeps its head
-    // (and its tail past `to`, if it reaches past).
-    if let Some((&start, &(end, k))) = map.range(..from).next_back()
-        && end > from
-    {
-        map.insert(start, (from, k));
-        if end > to {
-            map.insert(to, (end, k));
-        }
+    let (from, to) = (at, at.saturating_add(len));
+    let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
+    // Merge with every range it touches.
+    let first = ranges.partition_point(|r| r.1 < from);
+    let mut last = first;
+    let (mut lo, mut hi) = (from, to);
+    while last < ranges.len() && ranges[last].0 <= to {
+        lo = lo.min(ranges[last].0);
+        hi = hi.max(ranges[last].1);
+        last += 1;
     }
-    // Ranges that start inside go; the last may keep its tail.
-    let inside: Vec<usize> = map.range(from..to).map(|(&s, _)| s).collect();
-    for start in inside {
-        if let Some((end, k)) = map.remove(&start)
-            && end > to
-        {
-            map.insert(to, (end, k));
-        }
-    }
-    map.insert(from, (to, wc));
-}
-
-fn write_combined(address: usize) -> bool {
-    let map = ranges().read().unwrap_or_else(|e| e.into_inner());
-    matches!(map.range(..=address).next_back(), Some((_, &(end, true))) if address < end)
-}
-
-/// With the frame-rate line: what was left to the card since the last one.
-pub(crate) fn line(frames: f64) {
-    if !no_back() {
-        return;
-    }
-    let [n, bytes, small, small_bytes, kept_unwatched, kept_uncarded, unwatched, unwatched_bytes] =
-        std::array::from_fn(|i| SKIPPED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    ranges.splice(first..last, [(lo, hi)]);
+    let total: usize = ranges.iter().map(|r| r.1 - r.0).sum();
     tracing::info!(
-        "shaders' writes into write-combined title memory left on the card (VICTORY_WC_NO_BACK, under {} KiB kept), \
-         per frame: {n:.0} declarations, {:.1} MB declared (a range counted each time it is declared); \
-         small ones kept and copied back as before: {small:.0}, {:.1} MB declared; \
-         kept as before, the copy not known to be watched: {:.1} MB, not in the card's memory: {:.1} MB declared; \
-         refreshes that left them out, the memory not watched: {unwatched:.1}, {:.2} MB",
-        no_back_min() >> 10,
-        bytes / 1e6,
-        small_bytes / 1e6,
-        kept_unwatched / 1e6,
-        kept_uncarded / 1e6,
-        unwatched_bytes / 1e6
+        "title memory the CPU reaches write-combined or uncached: {at:#x}+{len:#x} (protection {protect:#x}); {} ranges, {} MB in all",
+        ranges.len(),
+        total >> 20
+    );
+}
+
+/// `[from, to)` is no longer committed/allocated: drop it from the tracked
+/// ranges so a later reuse at the same address starts fresh.
+pub(crate) fn title_memory_freed(from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
+    if ranges.is_empty() {
+        return;
+    }
+    let first = ranges.partition_point(|r| r.1 <= from);
+    if first == ranges.len() || ranges[first].0 >= to {
+        return;
+    }
+    let mut last = first;
+    while last < ranges.len() && ranges[last].0 < to {
+        last += 1;
+    }
+    let left = (ranges[first].0 < from).then_some((ranges[first].0, from));
+    let right = (ranges[last - 1].1 > to).then_some((to, ranges[last - 1].1));
+    let keep: Vec<(usize, usize)> = left.into_iter().chain(right).collect();
+    ranges.splice(first..last, keep);
+}
+
+/// Bytes of `[at, at + len)` in such memory.
+pub(crate) fn overlap(at: usize, len: usize) -> usize {
+    let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
+    if ranges.is_empty() {
+        return 0;
+    }
+    let to = at.saturating_add(len);
+    let mut i = ranges.partition_point(|r| r.1 <= at);
+    let mut n = 0;
+    while i < ranges.len() && ranges[i].0 < to {
+        n += ranges[i].1.min(to) - ranges[i].0.max(at);
+        i += 1;
+    }
+    n
+}
+
+/// Whether all of `[at, at + len)` is such memory.
+pub(crate) fn whole(at: usize, len: usize) -> bool {
+    len > 0 && overlap(at, len) == len
+}
+
+/// Whether every 64 KiB piece covering `[from, to)` within `[copy_start, copy_start + copy_len)`
+/// lies wholly in write-combined/uncached memory; returns the piece-aligned byte count if so.
+pub(crate) fn skip_compare_span(copy_start: usize, copy_len: usize, from: usize, to: usize) -> Option<usize> {
+    const PIECE: usize = 1 << 16;
+    let copy_end = copy_start.saturating_add(copy_len);
+    let lo = from.max(copy_start);
+    let hi = to.min(copy_end);
+    if lo >= hi {
+        return None;
+    }
+    let p_lo = (lo & !(PIECE - 1)).max(copy_start);
+    let p_hi = hi.next_multiple_of(PIECE).min(copy_end);
+    whole(p_lo, p_hi - p_lo).then_some(p_hi - p_lo)
+}
+
+pub(crate) fn count(which: usize, n: u64) {
+    BYTES[which].fetch_add(n, Ordering::Relaxed);
+}
+
+/// For the landing line.
+pub(crate) fn log(frames: f64) {
+    let b: Vec<f64> = BYTES.iter().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames / (1 << 20) as f64).collect();
+    if b[SCAN] == 0.0 && b[FETCH] == 0.0 && b[SKIPPED_COMPARE] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "landing into write-combined title memory per frame: looked through {:.1} MB in copies in the PC's memory, {:.1} MB of it \
+         write-combined; fetched {:.1} MB of card copies' pieces, {:.1} MB of it write-combined; left out {:.1} + {:.1} MB \
+         (VICTORY_SKIP_WC_LAND={}); skipped {:.1} MB GPU compares (VICTORY_SKIP_WC_COMPARE={})",
+        b[SCAN],
+        b[SCAN_WC],
+        b[FETCH],
+        b[FETCH_WC],
+        b[SKIPPED_SCAN],
+        b[SKIPPED_FETCH],
+        u8::from(skip_on()),
+        b[SKIPPED_COMPARE],
+        u8::from(skip_compare()),
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{skip_compare_span, title_memory_freed, title_memory_protection};
 
     #[test]
-    fn newest_protection_wins_and_cuts_older_ranges() {
-        let mut map = BTreeMap::new();
-        insert(&mut map, 0x1000, 0x9000, false);
-        insert(&mut map, 0x3000, 0x5000, true);
-        let got: Vec<_> = map.iter().map(|(&s, &(e, k))| (s, e, k)).collect();
-        assert_eq!(got, [(0x1000, 0x3000, false), (0x3000, 0x5000, true), (0x5000, 0x9000, false)]);
-        insert(&mut map, 0x2000, 0x6000, false);
-        let got: Vec<_> = map.iter().map(|(&s, &(e, k))| (s, e, k)).collect();
-        assert_eq!(got, [(0x1000, 0x2000, false), (0x2000, 0x6000, false), (0x6000, 0x9000, false)]);
-    }
-
-    #[test]
-    fn ranges_join_and_answer_overlaps() {
-        let mut r = Ranges::default();
-        r.add(10, 20);
-        r.add(30, 40);
-        r.add(20, 25);
-        r.add(12, 15);
-        assert_eq!(r.0.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), [(10, 25), (30, 40)]);
-        assert_eq!(r.overlapping(0, 11).collect::<Vec<_>>(), [(10, 25)]);
-        assert_eq!(r.overlapping(25, 30).collect::<Vec<_>>(), Vec::<(usize, usize)>::new());
-        assert_eq!(r.overlapping(24, 31).collect::<Vec<_>>(), [(10, 25), (30, 40)]);
-        r.add(5, 50);
-        assert_eq!(r.0.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), [(5, 50)]);
+    fn skip_compare_span_checks_piece_aligned_wc_coverage() {
+        let base = 0x7f00_1000_0000usize;
+        title_memory_protection(base, 0x2_0000, 0x2404);
+        // Wholly inside WC (unaligned copy inside WC region).
+        assert_eq!(skip_compare_span(base + 0x100, 0x1_0000, base + 0x200, base + 0x5000), Some(0x1_0000));
+        // Straddling start before WC is not skipped.
+        assert_eq!(skip_compare_span(base - 0x1_0000, 0x3_0000, base - 0x100, base + 0x1000), None);
+        // Inside WC piece of a mixed copy is skipped.
+        assert_eq!(skip_compare_span(base - 0x1_0000, 0x3_0000, base + 0x100, base + 0x2000), Some(0x1_0000));
+        title_memory_freed(base, base + 0x2_0000);
+        assert_eq!(skip_compare_span(base, 0x2_0000, base, base + 0x1000), None);
     }
 }
