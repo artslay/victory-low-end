@@ -581,7 +581,7 @@ impl Table {
         Some(u64::from(dst_off))
     }
 
-    /// [`Table::place`] with a job's last word ([`emu`]; 0 for every kind but
+    /// The placement operation with a job's last word ([`emu`]; 0 for every kind but
     /// an emulated mesh record's).
     pub(crate) fn place_emu(&mut self, id: u64, offset: u64, kind: u32, last: u32) -> Option<u64> {
         let source = self.sources[..self.source_count].iter().position(|&s| s == id)? as u32;
