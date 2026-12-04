@@ -289,6 +289,12 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
         ranges
             .into_iter()
             .filter_map(|(id, at, len)| Some((state.shown.get(&id)?.copy.upgrade()?, at as usize, len as usize)))
+            // Surgical recomp [mem]: skip readback scanning for non-CPU-read
+            // Heap 0/2 buffers (`cpu_access & 2 == 0`).
+            .filter(|(copy, _, _)| {
+                let (start, len) = copy.span();
+                !crate::recomp_mem::skip_picked(start, len, !copy.is_window())
+            })
             .collect()
     };
     Ranges { written: of(written, 0), looked: of(looked, 1) }
