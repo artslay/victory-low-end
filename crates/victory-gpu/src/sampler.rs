@@ -121,6 +121,100 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     .host()
 }
 
+/// Optional minimum anisotropy (`VICTORY_ANISO=2..=16`) for plain trilinear /
+/// anisotropic multi-mip material samplers (never touches point, comparison,
+/// min/max reduction, or single-mip LUT/post-process samplers).
+fn forced_aniso() -> Option<u32> {
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var("VICTORY_ANISO")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v >= 2)
+            .map(|v| v.clamp(2, 16));
+        if let Some(aniso) = v {
+            tracing::info!(aniso, "material sampler anisotropy floor active (VICTORY_ANISO)");
+        }
+        v
+    })
+}
+
+/// Optional additive mip LOD bias (`VICTORY_MIP_BIAS`, e.g. `-0.45`, clamped to
+/// `-3.0..=3.0`) for plain multi-mip trilinear/anisotropic material samplers.
+fn extra_mip_bias() -> f32 {
+    static SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var("VICTORY_MIP_BIAS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && v.abs() > 1e-4)
+            .map_or(0.0, |v| v.clamp(-3.0, 3.0));
+        if v.abs() > 1e-4 {
+            tracing::info!(bias = v, "material sampler mip LOD bias active (VICTORY_MIP_BIAS)");
+        }
+        v
+    })
+}
+
+/// Applies opt-in `VICTORY_ANISO` / `VICTORY_MIP_BIAS` tuning to a plain
+/// multi-mip trilinear or anisotropic sampler description.
+fn tune_fields(
+    filter: &mut D3D12_FILTER,
+    max_anisotropy: &mut u32,
+    mip_lod_bias: &mut f32,
+    min_lod: f32,
+    max_lod: f32,
+    aniso: Option<u32>,
+    bias: f32,
+) {
+    // Only plain trilinear (0x15) or plain anisotropic (0x55) samplers with a
+    // real mip range: never alters point, comparison, min/max, or 1-mip samplers.
+    let f = filter.0 as u32;
+    let plain_mip_linear = f == 0x15 || f == 0x55;
+    let multi_mip = max_lod > min_lod + 0.5;
+    if !plain_mip_linear || !multi_mip {
+        return;
+    }
+    if let Some(floor) = aniso {
+        *filter = D3D12_FILTER(0x55);
+        *max_anisotropy = (*max_anisotropy).max(floor).clamp(1, 16);
+    }
+    if bias.abs() > 1e-4 {
+        let base = if mip_lod_bias.is_finite() { *mip_lod_bias } else { 0.0 };
+        *mip_lod_bias = (base + bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    }
+}
+
+pub(crate) fn tune_desc(desc: &mut D3D12_SAMPLER_DESC) {
+    let aniso = forced_aniso();
+    let bias = extra_mip_bias();
+    if aniso.is_none() && bias == 0.0 {
+        return;
+    }
+    let before = (desc.Filter.0, desc.MaxAnisotropy, desc.MipLODBias.to_bits());
+    tune_fields(
+        &mut desc.Filter,
+        &mut desc.MaxAnisotropy,
+        &mut desc.MipLODBias,
+        desc.MinLOD,
+        desc.MaxLOD,
+        aniso,
+        bias,
+    );
+    if (desc.Filter.0, desc.MaxAnisotropy, desc.MipLODBias.to_bits()) != before {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n == 16 || n == 64 || n == 256 {
+            tracing::info!(
+                upgraded = n,
+                aniso = desc.MaxAnisotropy,
+                bias = desc.MipLODBias,
+                "tuned heap material samplers (VICTORY_ANISO / VICTORY_MIP_BIAS)"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +319,30 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn tune_fields_upgrades_only_plain_multi_mip_samplers() {
+        // Plain trilinear multi-mip -> upgraded to 16x aniso + bias.
+        let (mut f, mut a, mut b) = (D3D12_FILTER(0x15), 1u32, 0.0f32);
+        tune_fields(&mut f, &mut a, &mut b, 0.0, 12.0, Some(16), -0.5);
+        assert_eq!(f.0, 0x55);
+        assert_eq!(a, 16);
+        assert_eq!(b, -0.5);
+
+        // Single-mip post-process / LUT sampler -> untouched.
+        let (mut f2, mut a2, mut b2) = (D3D12_FILTER(0x15), 1u32, 0.0f32);
+        tune_fields(&mut f2, &mut a2, &mut b2, 0.0, 0.0, Some(16), -0.5);
+        assert_eq!((f2.0, a2, b2), (0x15, 1, 0.0));
+
+        // Shadow comparison sampler (0x95) -> untouched.
+        let (mut f3, mut a3, mut b3) = (D3D12_FILTER(0x95), 1u32, 0.0f32);
+        tune_fields(&mut f3, &mut a3, &mut b3, 0.0, 10.0, Some(16), -0.5);
+        assert_eq!((f3.0, a3, b3), (0x95, 1, 0.0));
+
+        // Point sampler (0x00) -> untouched.
+        let (mut f4, mut a4, mut b4) = (D3D12_FILTER(0x00), 1u32, 0.0f32);
+        tune_fields(&mut f4, &mut a4, &mut b4, 0.0, 10.0, Some(16), -0.5);
+        assert_eq!((f4.0, a4, b4), (0x00, 1, 0.0));
     }
 }
