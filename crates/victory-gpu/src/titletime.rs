@@ -24,6 +24,9 @@
 //! time in a thread-local, which goes to a shared table every few
 //! milliseconds, so nothing contended is touched per call.
 
+#![allow(dead_code)]
+// This instrumentation is an opt-in probe module; individual timing hooks are enabled by future call-site integrations.
+
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
