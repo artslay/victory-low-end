@@ -29,6 +29,9 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+clobber-diagnostics = ["diagnostics", "victory-hle/clobber-diagnostics"]
+framegen = ["victory-hle/framegen"]
+title-timing = ["victory-hle/title-timing"]
 
 [lints]
 workspace = true
