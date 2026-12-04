@@ -45,6 +45,7 @@ impl Recording<'_> {
         &self.0.list
     }
 
+    #[cfg(feature = "framegen")]
     /// At a host upscale recorded here: its depth and motion textures
     /// (title resources) and constants feed frame generation for the next
     /// present, once this list has run. Nothing when it is off.
@@ -59,6 +60,7 @@ impl Recording<'_> {
     }
 }
 
+#[cfg(feature = "framegen")]
 /// What frame generation needs of an upscaled frame besides its depth and
 /// motion vectors: the upscale's constants (as its description has them)
 /// and the motion and depth bits of its creation flags.
@@ -77,6 +79,7 @@ pub struct FrameInputs {
     pub motion_desc: [u32; 8],
 }
 
+#[cfg(feature = "framegen")]
 /// Turns on AMD frame generation for upscaled frames with
 /// `amd_fidelityfx_framegeneration_dx12.dll` from `dir`: the presenter's
 /// swap chain becomes its proxy. The DLL's path, or why not.
