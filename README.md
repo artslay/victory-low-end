@@ -244,12 +244,15 @@ the unlit boat and the black rectangles on the sea.
 - **Pipelines**: a 64 MB stack for the NVIDIA driver's compiler, compute pipelines started
   at creation, a 500 ms wait only in the first 60 frames (8 ms after), and a late
   pipeline holding up only the first frame that asks for it.
-- **Runtime PSO progress**: the in-game top-centre panel reports cumulative completed/total
-  host pipelines since process start, with a progress meter.
+- **Runtime PSO progress**: the in-game top-centre panel follows LARP's current-queue
+  counter (`made / of`), plain decimal formatting, smoothed 75% font and blue meter.
+  Small bursts under 10 jobs are suppressed; a drained batch is hidden.
 - **Duplicate PSO sharing**: live pipeline states with the same shader hashes and graphics
   state share one pending build and one host PSO.
 - **Draw-state reuse**: completed command-list state keeps reusable CPU container capacity
   under a 128-state / 64 MiB pool cap; set `VICTORY_STATE_POOL=0` to disable it.
+- **Null descriptor reuse**: repeated null CBV and buffer SRV/UAV descriptors of the same
+  type skip redundant host descriptor creation; texture-dimension nulls are not skipped.
 - **wave64 on 32-lane cards**: programs that would ask for 64-lane waves take the
   wave-wide form.
 - **DirectStorage** writes to read-only pages as the console's engine does.
