@@ -499,6 +499,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Runtime host-pipeline progress for the in-game overlay:
+/// (made in current batch, total in current batch, still pending).
+#[cfg(windows)]
+pub(crate) fn progress() -> (u64, u64, u64) {
+    make::progress()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
