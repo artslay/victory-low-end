@@ -125,7 +125,7 @@ impl Pending {
                 ) {
                     self.prewarmed.store(true, Ordering::SeqCst);
                     self.queue_state.store(RELEASED, Ordering::Relaxed);
-                    RELEASED.fetch_add(1, Ordering::Relaxed);
+                    RELEASED_PSO_COUNT.fetch_add(1, Ordering::Relaxed);
                     self.releasing.store(false, Ordering::SeqCst);
                     drop(made);
                 } else {
@@ -176,7 +176,7 @@ fn should_release_unasked_graphics(
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 /// Graphics PSOs made ahead, successfully stored in the driver library, and
 /// released before first use to reduce the live D3D12 PSO footprint.
-static RELEASED: AtomicU64 = AtomicU64::new(0);
+static RELEASED_PSO_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed on
 /// (`warm-bad.txt` beside the pipeline library, one key to a line, then
@@ -1060,7 +1060,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            released_unasked_graphics = RELEASED.load(Ordering::Relaxed),
+            released_unasked_graphics = RELEASED_PSO_COUNT.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
