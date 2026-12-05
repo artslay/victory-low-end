@@ -41,23 +41,22 @@ const BASE_H: u32 = 148;
 /// Screen margin from the top-left corner in physical pixels.
 const PANEL_POS: u32 = 8;
 
-/// Top-centre PSO progress panel dimensions (1x at <=1600p, 2x at 4K).
-const BANNER_W: u32 = 360;
-const BANNER_H: u32 = 38;
+/// Top-centre PSO progress panel: LARP's 40-column corner look at 75% scale.
+const BANNER_W: u32 = 378;
+const BANNER_H: u32 = 40;
 /// Screen margin from the top edge for the PSO progress panel in logical pixels.
 const BANNER_TOP: u32 = 8;
-/// Show banner after pending pipeline count stays > 0 for at least this long.
-const BANNER_SHOW_DELAY: Duration = Duration::from_secs(1);
-/// Hide banner after pending pipeline count stays 0 for at least this long.
-const BANNER_HIDE_DELAY: Duration = Duration::from_secs(10);
-/// After the banner hides, re-show only if a later burst exceeds this count.
-const BANNER_RESHOW_THRESHOLD: u64 = 50;
-/// Dark panel and blue progress meter (as in LARP's pipeline overlay).
-const BANNER_BG: [u8; 4] = [10, 12, 18, 242];
-const BANNER_EDGE: [u8; 4] = [42, 52, 70, 255];
-const BANNER_TRACK: [u8; 4] = [38, 45, 59, 255];
+/// LARP suppresses small follow-up bursts to avoid flashing during gameplay.
+const BANNER_SHOW_FROM: u64 = 10;
+const BANNER_BG: [u8; 4] = [16, 18, 24, 255];
+const BANNER_TRACK: [u8; 4] = [46, 54, 70, 255];
 const BANNER_FILL: [u8; 4] = [120, 170, 255, 255];
-const BANNER_VALUE: [u8; 4] = [145, 190, 255, 255];
+const BANNER_TITLE: [u8; 4] = [214, 220, 230, 255];
+const BANNER_VALUE: [u8; 4] = [146, 210, 255, 255];
+const BANNER_FONT_SCALE: f32 = 0.75;
+const BANNER_FONT_CELL_W: u32 = 12;
+const BANNER_FONT_GLYPH_W: usize = 10;
+const BANNER_FONT_GLYPH_H: usize = 18;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 128;
@@ -1097,6 +1096,101 @@ fn format_thousands(n: u64) -> String {
     out
 }
 
+/// The 5x9 source glyphs used by LARP's overlay for this panel's ASCII
+/// title, digits, separator and spaces. Scale2x smooths them to 10x18.
+fn pipeline_glyph_rows(c: char) -> [u8; 9] {
+    match c {
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110, 0, 0],
+        'o' => [0, 0, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110, 0, 0],
+        'm' => [0, 0, 0b11010, 0b10101, 0b10101, 0b10101, 0b10101, 0, 0],
+        'p' => [0, 0, 0b11110, 0b10001, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000],
+        'i' => [0b00100, 0, 0b01100, 0b00100, 0b00100, 0b00100, 0b01110, 0, 0],
+        'l' => [0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110, 0, 0],
+        'n' => [0, 0, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001, 0, 0],
+        'g' => [0, 0, 0b01111, 0b10001, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
+        'e' => [0, 0, 0b01110, 0b10001, 0b11111, 0b10000, 0b01110, 0, 0],
+        's' => [0, 0, 0b01110, 0b10000, 0b01110, 0b00001, 0b11110, 0, 0],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110, 0, 0],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110, 0, 0],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111, 0, 0],
+        '3' => [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110, 0, 0],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010, 0, 0],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110, 0, 0],
+        '6' => [0b01100, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110, 0, 0],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0, 0],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110, 0, 0],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100, 0, 0],
+        '/' => [0, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0, 0, 0],
+        ' ' => [0; 9],
+        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111, 0, 0],
+    }
+}
+
+fn pipeline_glyph(c: char) -> [[bool; BANNER_FONT_GLYPH_W]; BANNER_FONT_GLYPH_H] {
+    let rows = pipeline_glyph_rows(c);
+    let at = |x: isize, y: isize| {
+        (0..5).contains(&x)
+            && (0..9).contains(&y)
+            && (rows[y as usize] >> (4 - x)) & 1 != 0
+    };
+    let mut out = [[false; BANNER_FONT_GLYPH_W]; BANNER_FONT_GLYPH_H];
+    for y in 0..9isize {
+        for x in 0..5isize {
+            let px = at(x, y);
+            let (up, left, right, down) = (at(x, y - 1), at(x - 1, y), at(x + 1, y), at(x, y + 1));
+            let e0 = if left == up && left != down && up != right { up } else { px };
+            let e1 = if up == right && up != left && right != down { right } else { px };
+            let e2 = if down == left && down != right && left != up { left } else { px };
+            let e3 = if right == down && right != up && down != left { down } else { px };
+            let (ox, oy) = (2 * x as usize, 2 * y as usize);
+            out[oy][ox] = e0;
+            out[oy][ox + 1] = e1;
+            out[oy + 1][ox] = e2;
+            out[oy + 1][ox + 1] = e3;
+        }
+    }
+    out
+}
+
+/// Draws one LARP-style 10x18 glyph at 75% scale with area coverage, rather
+/// than nearest-neighbour scaling. This keeps the diagonals smooth like the
+/// reference overlay while preserving the same 12-pixel character grid.
+fn pipeline_text(canvas: &mut Canvas, column: u32, text: &str, y_source: u32, color: [u8; 4]) {
+    let scale = BANNER_FONT_SCALE;
+    for (n, ch) in text.chars().enumerate() {
+        let glyph = pipeline_glyph(ch);
+        let source_x = 12 + (column as usize + n) as u32 * BANNER_FONT_CELL_W + 1;
+        let x0 = (source_x as f32 * scale).round() as u32;
+        let x1 = ((source_x + BANNER_FONT_GLYPH_W as u32) as f32 * scale).round() as u32;
+        let y0 = (y_source as f32 * scale).round() as u32;
+        let y1 = ((y_source + BANNER_FONT_GLYPH_H as u32) as f32 * scale).round() as u32;
+        for y in y0..y1.min(canvas.h as u32) {
+            let (v0, v1) = ((y - y0) as f32 / scale, (y + 1 - y0) as f32 / scale);
+            for x in x0..x1.min(canvas.w as u32) {
+                let (u0, u1) = ((x - x0) as f32 / scale, (x + 1 - x0) as f32 / scale);
+                let mut coverage = 0.0f32;
+                for gy in (v0 as usize)..BANNER_FONT_GLYPH_H.min(v1.ceil() as usize) {
+                    let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                    for gx in (u0 as usize)..BANNER_FONT_GLYPH_W.min(u1.ceil() as usize) {
+                        if glyph[gy][gx] {
+                            coverage += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                        }
+                    }
+                }
+                let coverage = (coverage / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let at = (y as usize * canvas.w + x as usize) as usize;
+                    let under = canvas.rgba[at];
+                    canvas.rgba[at] = std::array::from_fn(|i| {
+                        (f32::from(under[i]) + (f32::from(color[i]) - f32::from(under[i])) * coverage)
+                            .round() as u8
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Width of a progress meter, clamped to its track and calculated without
 /// overflowing when a batch contains a very large number of pipelines.
 fn pipeline_meter_width(made: u64, total: u64, width: u32) -> u32 {
@@ -1106,38 +1200,25 @@ fn pipeline_meter_width(made: u64, total: u64, width: u32) -> u32 {
     ((u128::from(made.min(total)) * u128::from(width)) / u128::from(total)) as u32
 }
 
-/// Paints the top-centre runtime PSO progress panel. The first row shows the
-/// completed and total pipeline counts; the second is a blue progress meter.
+/// Paints LARP's 40-column top panel: smoothed text on the first row and
+/// a thin blue meter below it. The numbers are plain, ungrouped decimals.
 fn paint_loading_banner(made: u64, total: u64) -> Canvas {
-    const PAD_X: u32 = 9;
-    const TEXT_Y: u32 = 5;
-    const TRACK_Y: u32 = 26;
-    const TRACK_H: u32 = 4;
-    let mut c = Canvas::new(BANNER_W, BANNER_H, [0, 0, 0, 0]);
-    c.rect(0, 0, BANNER_W, BANNER_H, BANNER_BG);
-    c.border(0, 0, BANNER_W, BANNER_H, BANNER_EDGE);
+    const COLUMNS: u32 = 40;
+    const TRACK_X: u32 = 9;
+    const TRACK_Y: u32 = 10;
+    const TRACK_H: u32 = 3;
+    let mut c = Canvas::new(BANNER_W, BANNER_H, BANNER_BG);
+    let title = "Compiling pipelines";
+    let count = format!("{made} / {total}");
+    let count_columns = count.chars().count() as u32;
+    pipeline_text(&mut c, 0, title, 14, BANNER_TITLE);
+    pipeline_text(&mut c, COLUMNS.saturating_sub(count_columns), &count, 14, BANNER_VALUE);
 
-    let title = "COMPILING PIPELINES";
-    let count = format!("{} / {}", format_thousands(made), format_thousands(total));
-    let text_width = |text: &str| -> u32 {
-        let n = text.len() as u32;
-        if n == 0 { 0 } else { n * (GLYPH.0 + 1) - 1 }
-    };
-    let count_width = text_width(&count);
-    c.text(PAD_X, TEXT_Y, 1, WHITE, title);
-    c.text(
-        BANNER_W.saturating_sub(PAD_X).saturating_sub(count_width),
-        TEXT_Y,
-        1,
-        BANNER_VALUE,
-        &count,
-    );
-
-    let track_width = BANNER_W.saturating_sub(PAD_X * 2);
-    c.rect(PAD_X, TRACK_Y, track_width, TRACK_H, BANNER_TRACK);
+    let track_width = BANNER_W.saturating_sub(TRACK_X * 2);
+    c.rect(TRACK_X, TRACK_Y, track_width, TRACK_H, BANNER_TRACK);
     let filled = pipeline_meter_width(made, total, track_width);
     if filled > 0 {
-        c.rect(PAD_X, TRACK_Y, filled, TRACK_H, BANNER_FILL);
+        c.rect(TRACK_X, TRACK_Y, filled, TRACK_H, BANNER_FILL);
     }
     c
 }
@@ -1148,55 +1229,26 @@ enum BannerTransition {
     Hidden,
 }
 
-/// Pure hysteresis state machine for the top-centre shader loading banner.
+/// Visibility state for the runtime PSO panel. LARP shows batches of at
+/// least ten jobs and hides the panel as soon as the queue drains.
 struct LoadingBannerState {
     started: Instant,
     visible: bool,
-    shown_once: bool,
-    nonzero_since: Option<Instant>,
-    zero_since: Option<Instant>,
 }
 
 impl LoadingBannerState {
     fn new(now: Instant) -> Self {
-        Self {
-            started: now,
-            visible: false,
-            shown_once: false,
-            nonzero_since: None,
-            zero_since: None,
-        }
+        Self { started: now, visible: false }
     }
 
-    fn update(&mut self, now: Instant, count: u64) -> Option<BannerTransition> {
-        if !self.visible {
-            if !self.shown_once {
-                if count > 0 {
-                    let since = *self.nonzero_since.get_or_insert(now);
-                    if now.saturating_duration_since(since) >= BANNER_SHOW_DELAY {
-                        self.visible = true;
-                        self.shown_once = true;
-                        self.nonzero_since = None;
-                        self.zero_since = None;
-                        return Some(BannerTransition::Shown);
-                    }
-                } else {
-                    self.nonzero_since = None;
-                }
-            } else if count > BANNER_RESHOW_THRESHOLD {
-                self.visible = true;
-                self.zero_since = None;
-                return Some(BannerTransition::Shown);
-            }
-        } else if count == 0 {
-            let since = *self.zero_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= BANNER_HIDE_DELAY {
-                self.visible = false;
-                self.zero_since = None;
-                return Some(BannerTransition::Hidden);
-            }
-        } else {
-            self.zero_since = None;
+    fn update(&mut self, total: u64, pending: u64) -> Option<BannerTransition> {
+        if !self.visible && total >= BANNER_SHOW_FROM {
+            self.visible = true;
+            return Some(BannerTransition::Shown);
+        }
+        if self.visible && pending == 0 {
+            self.visible = false;
+            return Some(BannerTransition::Hidden);
         }
         None
     }
@@ -1233,10 +1285,10 @@ impl LoadingBanner {
         if !banner_enabled() || self.failed {
             return;
         }
-        // Read cumulative PSO compilation progress since process start.
+        // The queue reports the current batch, not a process-lifetime total.
         let (made, total, pending) = crate::pipeline::progress();
         let now = Instant::now();
-        let transition = self.state.update(now, pending);
+        let transition = self.state.update(total, pending);
         match transition {
             Some(BannerTransition::Shown) => {
                 tracing::info!(
@@ -1279,9 +1331,7 @@ impl LoadingBanner {
         }
         let Some(buffers) = &mut self.buffers else { return };
         if !need_paint && (made, total) != self.last_progress {
-            let due = self
-                .last_paint
-                .is_none_or(|t| now.saturating_duration_since(t) >= EVERY || pending == 0);
+            let due = self.last_paint.is_none_or(|t| now.saturating_duration_since(t) >= EVERY);
             if due {
                 need_paint = true;
             }
@@ -1519,39 +1569,30 @@ mod tests {
     }
 
     #[test]
-    fn loading_banner_formats_and_paints_cleanly() {
-        assert_eq!(format_thousands(0), "0");
-        assert_eq!(format_thousands(42), "42");
-        assert_eq!(format_thousands(999), "999");
-        assert_eq!(format_thousands(1_000), "1,000");
-        assert_eq!(format_thousands(1_234), "1,234");
-        assert_eq!(format_thousands(12_345), "12,345");
-        assert_eq!(format_thousands(1_234_567), "1,234,567");
-
+    fn loading_banner_matches_larp_progress_format_and_font() {
         let made = 51_455;
         let total = 60_619;
+        let count = format!("{made} / {total}");
+        assert_eq!(count, "51455 / 60619");
+        assert_eq!(("Compiling pipelines".chars().count() as u32) * 9, 171);
+        assert_eq!((count.chars().count() as u32) * 9, 117);
+
         let canvas = paint_loading_banner(made, total);
         assert_eq!((canvas.w as u32, canvas.h as u32), (BANNER_W, BANNER_H));
         assert_eq!(pipeline_meter_width(0, total, BANNER_W - 18), 0);
         assert_eq!(pipeline_meter_width(total / 2, total, BANNER_W - 18), (BANNER_W - 18) / 2);
         assert_eq!(pipeline_meter_width(total, total, BANNER_W - 18), BANNER_W - 18);
         assert_eq!(pipeline_meter_width(10, 0, BANNER_W - 18), 0);
-        assert_eq!(
-            format!("{} / {}", format_thousands(made), format_thousands(total)),
-            "51,455 / 60,619"
-        );
-
-        let title_width = ("COMPILING PIPELINES".len() as u32) * (GLYPH.0 + 1) - 1;
-        let count_width = ("51,455 / 60,619".len() as u32) * (GLYPH.0 + 1) - 1;
-        assert!(title_width + count_width + 24 < BANNER_W, "title and count must not overlap");
         let x0_720p = 1280u32.saturating_sub(BANNER_W) / 2;
         assert!(x0_720p > PANEL_POS + BASE_W, "banner x0={x0_720p} overlaps top-left HUD");
-        assert_eq!(canvas.rgba[0], BANNER_BG, "panel has a dark backdrop");
+        assert_eq!(canvas.rgba[0], BANNER_BG);
         assert_eq!(
-            canvas.rgba[(26 * BANNER_W + 9) as usize],
+            canvas.rgba[(TRACK_Y * BANNER_W + TRACK_X) as usize],
             BANNER_FILL,
             "the filled meter starts at the left of its track"
         );
+        assert!(canvas.rgba.iter().any(|pixel| *pixel == BANNER_TITLE), "the LARP-style title glyphs were painted");
+        assert!(canvas.rgba.iter().any(|pixel| *pixel == BANNER_VALUE), "the count glyphs were painted");
         for scale in [1u32, 2] {
             let w = BANNER_W * scale;
             let h = BANNER_H * scale;
@@ -1563,63 +1604,25 @@ mod tests {
     }
 
     #[test]
-    fn loading_banner_hysteresis_state_machine() {
-        let t0 = Instant::now();
-        let mut s = LoadingBannerState::new(t0);
+    fn loading_banner_uses_larps_batch_show_and_hide_threshold() {
+        let mut s = LoadingBannerState::new(Instant::now());
+        assert_eq!(s.update(9, 9), None);
         assert!(!s.visible);
 
-        // Brief blip < 1s must not show.
-        assert_eq!(s.update(t0, 10), None);
-        assert_eq!(s.update(t0 + Duration::from_millis(900), 10), None);
-        assert!(!s.visible);
-        // Dropping to 0 resets the 1s timer.
-        assert_eq!(s.update(t0 + Duration::from_millis(950), 0), None);
-        assert_eq!(s.update(t0 + Duration::from_millis(1200), 10), None);
-        assert_eq!(s.update(t0 + Duration::from_millis(2100), 10), None);
+        assert_eq!(s.update(10, 10), Some(BannerTransition::Shown));
+        assert!(s.visible);
+        assert_eq!(s.update(10, 3), None);
+        assert!(s.visible);
+
+        assert_eq!(s.update(10, 0), Some(BannerTransition::Hidden));
         assert!(!s.visible);
 
-        // Sustained > 0 for >= 1s shows the banner.
-        assert_eq!(
-            s.update(t0 + Duration::from_millis(2200), 1234),
-            Some(BannerTransition::Shown)
-        );
-        assert!(s.visible);
-
-        // Staying at 0 for < 10s keeps it visible.
-        assert_eq!(s.update(t0 + Duration::from_secs(5), 0), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(14), 0), None);
-        assert!(s.visible);
-        // A single pipeline resets the 10s hide timer.
-        assert_eq!(s.update(t0 + Duration::from_secs(14) + Duration::from_millis(500), 1), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(15), 0), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(24), 0), None);
-        assert!(s.visible);
-
-        // Reaching 10s continuously at 0 hides it.
-        assert_eq!(
-            s.update(t0 + Duration::from_secs(25), 0),
-            Some(BannerTransition::Hidden)
-        );
+        // A later small queue burst does not blink the overlay back on.
+        assert_eq!(s.update(4, 4), None);
         assert!(!s.visible);
-
-        // Small post-load compilation bursts (<= 50) must NOT blink the banner back on.
-        assert_eq!(s.update(t0 + Duration::from_secs(30), 1), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(35), 50), None);
-        assert!(!s.visible);
-
-        // A large burst (> 50) re-shows the banner, and it again waits 10s at 0 to hide.
-        assert_eq!(
-            s.update(t0 + Duration::from_secs(40), 51),
-            Some(BannerTransition::Shown)
-        );
+        assert_eq!(s.update(12, 5), Some(BannerTransition::Shown));
         assert!(s.visible);
-        assert_eq!(s.update(t0 + Duration::from_secs(41), 0), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(50), 0), None);
-        assert!(s.visible);
-        assert_eq!(
-            s.update(t0 + Duration::from_secs(51), 0),
-            Some(BannerTransition::Hidden)
-        );
+        assert_eq!(s.update(12, 0), Some(BannerTransition::Hidden));
         assert!(!s.visible);
     }
 
