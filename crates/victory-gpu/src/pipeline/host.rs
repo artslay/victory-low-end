@@ -581,8 +581,12 @@ fn resolve_depth_bounds(host: &crate::host::Host, g: &GraphicsState) -> bool {
     }
 }
 
-fn format_state(g: &GraphicsState, depth_bounds: bool) -> String {
-    let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+fn format_state(
+    g: &GraphicsState,
+    depth_bounds: bool,
+    blend: &D3D12_BLEND_DESC,
+) -> String {
+    let (d, r) = (&g.depth, &g.rasterizer);
     let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
         format!(
             "fail {} depth-fail {} pass {} func {}",
@@ -590,8 +594,28 @@ fn format_state(g: &GraphicsState, depth_bounds: bool) -> String {
         )
     };
     let bounds = if depth_bounds { " bounds true" } else { "" };
+    let independent = blend.IndependentBlendEnable.as_bool();
+    let targets = (0..g.targets.NumRenderTargets.min(8) as usize)
+        .map(|i| {
+            let b = &blend.RenderTarget[if independent { i } else { 0 }];
+            format!(
+                "rt{i}:fmt={} blend={} src={} dst={} op={} src_a={} dst_a={} op_a={} mask={:#x}",
+                g.targets.RTFormats[i].0,
+                b.BlendEnable.as_bool(),
+                b.SrcBlend.0,
+                b.DestBlend.0,
+                b.BlendOp.0,
+                b.SrcBlendAlpha.0,
+                b.DestBlendAlpha.0,
+                b.BlendOpAlpha.0,
+                b.RenderTargetWriteMask
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+        "dsv={} depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; independent-blend {}; targets [{targets}]",
+        g.depth_format.0,
         d.DepthEnable.as_bool(),
         d.DepthWriteMask.0,
         d.DepthFunc.0,
@@ -602,12 +626,39 @@ fn format_state(g: &GraphicsState, depth_bounds: bool) -> String {
         face(&d.BackFace),
         r.CullMode.0,
         r.FrontCounterClockwise.as_bool(),
-        b.BlendEnable.as_bool(),
-        b.SrcBlend.0,
-        b.DestBlend.0,
-        b.BlendOp.0,
-        b.RenderTargetWriteMask
+        independent
     )
+}
+
+fn render_state_diag_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RENDER_STATE_DIAG").is_some_and(|v| v == "1")
+    })
+}
+
+fn diagnose_graphics_state(
+    shaders: &[Arc<Shader>],
+    g: &GraphicsState,
+    depth_bounds: bool,
+    effective_blend: &D3D12_BLEND_DESC,
+    emulated_mesh: bool,
+) {
+    if !render_state_diag_on() {
+        return;
+    }
+    static REPORTED: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let n = REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 128 {
+        tracing::info!(
+            ?shaders,
+            emulated_mesh,
+            raw_state = %format_state(g, depth_bounds, &g.blend),
+            host_state = %format_state(g, depth_bounds, effective_blend),
+            "render-state diagnostic: graphics pipeline inputs"
+        );
+    }
 }
 
 fn add_stage_bindings(
@@ -1051,7 +1102,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 name: format!("{shaders:?}"),
-                state: format_state(g, depth_bounds),
+                state: format_state(g, depth_bounds, &blend),
             });
         }
 
@@ -1207,7 +1258,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: format_state(g, depth_bounds),
+                state: format_state(g, depth_bounds, &blend),
             });
         }
 
@@ -1324,7 +1375,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            state: format_state(g, depth_bounds),
+            state: format_state(g, depth_bounds, &blend),
         })
     }
 }
