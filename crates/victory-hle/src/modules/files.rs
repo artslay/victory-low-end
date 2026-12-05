@@ -207,16 +207,15 @@ fn wide(path: *const u16) -> Wide {
     Wide(path, host)
 }
 
-/// Title paths are normally debug-only. TTD stores are logged at info
-/// level so a missing or misdirected graphics-store lookup is visible in
-/// ordinary launch logs without enabling noisy filesystem tracing.
+/// Title paths on virtual drives are visible at info level so path resolution
+/// can be compared with the host file opens. Other paths stay debug-only.
 fn trace(path: &[u16], host: Option<&[u16]>) {
     let path_text = String::from_utf16_lossy(path);
-    let is_ttd_path = {
+    let is_ttd = {
         let lower = path_text.to_ascii_lowercase();
         lower.contains("\\ttdb\\") || lower.ends_with(".ttpf")
     };
-    if is_ttd_path {
+    if is_ttd {
         tracing::info!(
             path = %path_text,
             host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
