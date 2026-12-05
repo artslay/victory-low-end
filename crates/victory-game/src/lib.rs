@@ -30,12 +30,19 @@ pub struct RequiredFile {
     pub without: &'static str,
 }
 
-/// What is wrong with a package's required files: those not there, unreadable
-/// or entirely zeroed, and those whose size differs from a known working copy.
+/// A required package file that exists but fails a content check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidFile {
+    pub file: &'static RequiredFile,
+    pub reason: &'static str,
+}
+
+/// What is wrong with a package's required files: those not there, invalid
+/// in content, or whose size differs from a known working copy.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PackageCheck {
     pub missing: Vec<&'static RequiredFile>,
-    pub invalid: Vec<&'static RequiredFile>,
+    pub invalid: Vec<InvalidFile>,
     pub other_size: Vec<(&'static RequiredFile, u64)>,
 }
 
