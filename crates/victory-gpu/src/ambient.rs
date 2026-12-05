@@ -126,7 +126,19 @@ pub(crate) fn read_live(text: &str) {
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    let setting = set();
+    if setting == Set::Off {
+        if !crate::pipeline::bvh_builder_enabled() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "the title's ray-tracing structure builder is disabled and the indirect-light stand-in is off; interior diffuse light can be missing (VICTORY_AMBIENT=1 enables the estimate without enabling the builder)"
+                );
+            });
+        }
+        return false;
+    }
+    !crate::pipeline::builder_runs()
 }
 
 /// The most the air scatters, as a multiple of the light around
