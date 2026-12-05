@@ -414,6 +414,9 @@ impl<'a> SkipMovies<'a> {
     pub fn new(inner: &'a dyn ImportResolver, exports: Exports<'a>, mode: SkipMode) -> Self {
         match mode {
             SkipMode::Off => {}
+            SkipMode::FirstNonLooping => tracing::info!(
+                "{SWITCH}=first: the first non-looping movie is skipped once"
+            ),
             SkipMode::NonLooping => tracing::info!(
                 "{SWITCH}=1: movies that do not loop end on their first playback tick"
             ),
