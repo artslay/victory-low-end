@@ -532,6 +532,58 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+/// Thread count for DirectStorage requests (defaults to the host's logical CPUs).
+fn workers() -> usize {
+    std::env::var("VICTORY_DSTORAGE_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// Whether DirectStorage workers yield priority to the title.
+fn workers_below() -> bool {
+    static BELOW: OnceLock<bool> = OnceLock::new();
+    *BELOW.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_PRIORITY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("below"))
+    })
+}
+
+/// Whether reads inside a submitted batch are scheduled costliest first.
+/// The legacy fair policy remains the default; set VICTORY_DSTORAGE_ORDER=oldest to opt in.
+fn order_oldest() -> bool {
+    static OLDEST: OnceLock<bool> = OnceLock::new();
+    *OLDEST.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_ORDER")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("oldest"))
+    })
+}
+
+/// Estimated time cost of one request, used only to order reads inside a batch.
+fn cost(request: &Request) -> u64 {
+    let options = request.options;
+    let read = if options & MEMORY_SOURCE != 0 {
+        0
+    } else {
+        2 * u64::from(request.source_size) + 50_000
+    };
+    // Relative decode cost per destination byte.
+    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 0,
+        (bc, zlib) => {
+            let bc = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            bc + if zlib { 800 } else { 0 }
+        }
+    };
+    read + u64::from(request.destination_size) * per_byte / 1_000
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -555,6 +607,8 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Schedule the oldest submitted batch first, with its costliest reads first.
+    oldest: bool,
 }
 
 /// A queue's requests in the scheduler.
@@ -613,6 +667,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    oldest: order_oldest(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -620,8 +675,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let started = (0..workers)
+        let requested = workers();
+        let started = (0..requested)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
@@ -629,7 +684,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            requested,
+            below_normal = workers_below(),
+            order = if order_oldest() { "oldest batch / costliest reads first" } else { "fair queue order" },
+            "dstorage: workers"
+        );
     });
     Some(scheduler)
 }
@@ -765,6 +826,15 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    if workers_below() {
+        // SAFETY: this changes only the current worker's scheduling priority.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -832,9 +902,13 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let oldest = self.oldest;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| {
+                let first = l.reads.front()?.0;
+                Some(if oldest { (first, 0, id) } else { (l.clock, first, id) })
+            })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
@@ -894,6 +968,16 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+
+        let oldest = self.oldest;
+        let mut batch = lane.reads.len();
+        let costliest_first = |reads: &mut VecDeque<(u64, Read)>, from: usize| {
+            if oldest && reads.len().saturating_sub(from) > 1 {
+                reads.make_contiguous()[from..]
+                    .sort_by_key(|(_, read)| std::cmp::Reverse(cost(&read.request)));
+            }
+        };
+
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -902,9 +986,16 @@ impl Lanes {
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => {
+                    // A status entry ends this batch. Sort only its reads;
+                    // sequence numbers remain unchanged for completion/error reporting.
+                    costliest_first(&mut lane.reads, batch);
+                    batch = lane.reads.len();
+                    lane.statuses.push_back((seq, status));
+                }
             }
         }
+        costliest_first(&mut lane.reads, batch);
         lane.flush();
     }
 }
