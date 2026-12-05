@@ -241,36 +241,12 @@ const OWN_SCALE_MAX: (usize, [u8; 8]) = (
 );
 
 fn own_scale_hooks_match(actual_min: &[u8], actual_max: &[u8], scale: f32) -> bool {
-    let expected_min = own_scale_code(scale);
+    // The early loader hook changes the four-byte immediate only. Accept
+    // that exact instruction plus the exact maximum-scale hook it installs.
+    // Do not accept a generic C7 instruction or a partially patched site.
+    let mut expected_min = OWN_SCALE.bytes.to_vec();
+    expected_min[6..10].copy_from_slice(&scale.to_le_bytes());
     actual_min == expected_min.as_slice() && actual_max == OWN_SCALE_MAX.1
-}
-
-/// The loader's early hooks run while mapping the image, before this module
-/// applies the legacy resolution switches. Recognize their exact result so
-/// the second patch pass does not mistake an already-applied 1.0/0.75/etc.
-/// scale for an unsupported title build.
-///
-/// # Safety
-/// The image stays mapped and `size` bytes are readable at `base`.
-unsafe fn own_scale_already_applied(base: usize, size: usize, scale: f32) -> bool {
-    let Some(min_end) = OWN_SCALE.at.checked_add(OWN_SCALE.bytes.len()) else {
-        return false;
-    };
-    let Some(max_end) = OWN_SCALE_MAX.0.checked_add(OWN_SCALE_MAX.1.len()) else {
-        return false;
-    };
-    if min_end > size || max_end > size {
-        return false;
-    }
-    // SAFETY: both ranges were checked against the mapped image size.
-    let actual_min = unsafe {
-        std::slice::from_raw_parts((base + OWN_SCALE.at) as *const u8, OWN_SCALE.bytes.len())
-    };
-    // SAFETY: both ranges were checked against the mapped image size.
-    let actual_max = unsafe {
-        std::slice::from_raw_parts((base + OWN_SCALE_MAX.0) as *const u8, OWN_SCALE_MAX.1.len())
-    };
-    own_scale_hooks_match(actual_min, actual_max, scale)
 }
 
 /// What goes at [`FFX_SCALE`] for `scale`: both loads read `scale`, written
