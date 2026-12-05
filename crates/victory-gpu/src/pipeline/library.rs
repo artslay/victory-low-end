@@ -72,6 +72,9 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Once a store is refused, keep subsequently built graphics PSOs resident:
+/// they cannot all be assumed reloadable from this library.
+static STORE_FAILED: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -474,6 +477,12 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// Whether an in-memory pipeline is safe to release and reload later. This
+/// also works without a disk folder: the live delta library is sufficient.
+pub(crate) fn can_reload() -> bool {
+    library().is_some() && STORE_FAILED.load(Ordering::Relaxed) == 0
+}
+
 /// Opens the two-tier `(base, delta)` pipeline libraries (`ReVIctory 5ccd6e46`).
 /// `base` stays read-only so periodic saves only serialize the small `delta`
 /// library; when `base_blob` is absent/rejected, `delta` saves directly to
@@ -608,8 +617,19 @@ pub(crate) fn pipeline(
     storing.next("pipeline: store a PSO in the driver library");
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.delta.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    match unsafe { library.delta.StorePipeline(PCWSTR(wide.as_ptr()), &pso) } {
+        Ok(()) => {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            if STORE_FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    error = %e,
+                    name,
+                    "host pipeline library refused a PSO store; unasked graphics PSOs will remain resident"
+                );
+            }
+        }
     }
     Ok(pso)
 }
