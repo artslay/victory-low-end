@@ -7974,3 +7974,45 @@ mod record_hash_tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod state_pool_tests {
+    use super::State;
+
+    #[test]
+    fn pooled_state_clears_gpu_state_but_keeps_bounded_cpu_capacity() {
+        let mut state = State::default();
+        state.pipeline = 0x1234;
+        state.heaps = [0x1000, 0x2000];
+        state.host_pipeline = 0x3000;
+        state.dispatch_grid = Some([17, 3, 1]);
+        state.graphics.reserve(48);
+        state.compute.reserve(24);
+        state.targets.reserve(16);
+        state.target_handles.reserve(16);
+        state.viewports.reserve(8);
+        state.scissors.reserve(8);
+        state.dynamic.reserve(12);
+        state.fresh_tables.reserve(32);
+        state.fresh_tables_content.reserve(16);
+        state.root_srv_slots.reserve(16);
+        state.root_uav_slots.reserve(16);
+        let graphics_capacity = state.graphics.capacity();
+        let dynamic_capacity = state.dynamic.capacity();
+
+        state.clear_for_pool();
+
+        assert_eq!(state.pipeline, 0);
+        assert_eq!(state.heaps, [0; 2]);
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.dispatch_grid, None);
+        assert!(state.dynamic.is_empty());
+        assert!(state.fresh_tables.is_empty());
+        assert!(state.fresh_tables_content.is_empty());
+        assert!(state.root_srv_slots.is_empty());
+        assert!(state.root_uav_slots.is_empty());
+        assert!(state.graphics.capacity() >= graphics_capacity);
+        assert!(state.dynamic.capacity() >= dynamic_capacity);
+        assert!(state.pool_bytes() > 0);
+    }
+}
