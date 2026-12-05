@@ -249,6 +249,10 @@ the unlit boat and the black rectangles on the sea.
   Small bursts under 10 jobs are suppressed; a drained batch is hidden.
 - **Duplicate PSO sharing**: live pipeline states with the same shader hashes and graphics
   state share one pending build and one host PSO.
+- **Graphics PSO residency**: an unasked graphics PSO compiled ahead is released after a
+  successful driver-library store, then reloaded from that library on first use. Compute
+  PSOs and graphics PSOs already requested by the game stay resident; release is disabled
+  when a library store fails or mapped-library file safety cannot be guaranteed.
 - **Draw-state reuse**: completed command-list state keeps reusable CPU container capacity
   under a 128-state / 64 MiB pool cap; set `VICTORY_STATE_POOL=0` to disable it.
 - **Null descriptor reuse**: repeated null CBV and buffer SRV/UAV descriptors of the same
