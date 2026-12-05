@@ -751,8 +751,6 @@ mod app {
             .env("VICTORY_RT_MISS", "1")
             .env("VICTORY_MEMORY_CARD_MB", "512")
             .env("VICTORY_COMPILER_GUARD", "1")
-            // Continue only the exact, signature-checked TTD INT3 at +0x3e42541.
-            .env("VICTORY_SKIP_TITLE_ASSERTS", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
             .env("VICTORY_OUTPUT", &display_mode)
             .env("VICTORY_WINDOW_MAX", &display_mode);
@@ -781,7 +779,6 @@ mod app {
                     "Апскейлер: выбор Series X по умолчанию."
                 });
                 append_log(state, &format!("RAM watchdog: {}", if watchdog_enabled(state) { "включён (3 последовательных критических замера)" } else { "выключен" }));
-                append_log(state, "TTD breakpoint workaround: enabled only for the known +0x3e42541 site and matching RSI/RDI signature");
                 append_log(state, &format!("stdout: {}", stdout_path.display()));
                 append_log(state, &format!("stderr: {}", stderr_path.display()));
             }
