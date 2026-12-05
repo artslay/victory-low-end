@@ -148,78 +148,6 @@ const FATAL: [i32; 6] = [
 ];
 
 
-// A single known title check is resumable only on explicit request. The
-// register pair identifies the same unresolved TTD key in the 4 and 5 Dec
-// crash reports; other INT3s must remain fatal and visible.
-const KNOWN_TITLE_BREAKPOINT: &str =
-    "victory-image-b99f876b74d4a77f.dll+0x3e42541";
-const KNOWN_TITLE_TTD_KEY: u64 = 0xf98c_39ca_2f0c_d62a;
-const KNOWN_TITLE_TTD_OWNER: u64 = 0x29db_39a8_e9fc_1f17;
-
-fn known_title_breakpoint(site: &str, bytes: [u8; 2], context: &CONTEXT) -> bool {
-    site == KNOWN_TITLE_BREAKPOINT
-        && bytes[0] == 0xcc
-        && bytes[1] != 0xcc
-        && context.Rsi == KNOWN_TITLE_TTD_KEY
-        && context.Rdi == KNOWN_TITLE_TTD_OWNER
-}
-
-fn read_instruction_prefix(at: usize, bytes: &mut [u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut read = 0usize;
-    // SAFETY: ReadProcessMemory validates the source range in this process.
-    unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            at as *const _,
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            &mut read,
-        ) != 0
-            && read == bytes.len()
-    }
-}
-
-/// Opt-in continuation for the one observed TTD-key breakpoint. This does
-/// not repair the missing/failed lookup; it lets the exact call continue so
-/// a subsequent failure can be diagnosed. Disabled unless the caller sets
-/// VICTORY_SKIP_TITLE_ASSERTS=1.
-unsafe fn skip_known_title_breakpoint(info: *mut EXCEPTION_POINTERS) -> bool {
-    if !std::env::var_os("VICTORY_SKIP_TITLE_ASSERTS").is_some_and(|v| v == "1") {
-        return false;
-    }
-    // SAFETY: the system passes valid exception pointers.
-    let (record, context) =
-        unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
-        return false;
-    }
-    let at = record.ExceptionAddress as usize;
-    let mut bytes = [0u8; 2];
-    if !read_instruction_prefix(at, &mut bytes) {
-        return false;
-    }
-    let Some(site) = module_of(at) else {
-        return false;
-    };
-    if !known_title_breakpoint(&site, bytes, context) {
-        return false;
-    }
-    static REPORTED: std::sync::Once = std::sync::Once::new();
-    REPORTED.call_once(|| {
-        tracing::warn!(
-            site,
-            instruction = format_args!("{:02x} {:02x}", bytes[0], bytes[1]),
-            rsi = format_args!("{:#018x}", context.Rsi),
-            rdi = format_args!("{:#018x}", context.Rdi),
-            "stepping over the known title TTD breakpoint (VICTORY_SKIP_TITLE_ASSERTS=1); this is a diagnostic workaround, not a lookup fix"
-        );
-    });
-    context.Rip = at as u64 + 1;
-    true
-}
-
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
 /// line at `rax` (see [`clzero`] for the loops around it);
@@ -564,10 +492,6 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
-        return -1; // EXCEPTION_CONTINUE_EXECUTION
-    }
-    // SAFETY: the handler received the system's exception pointers.
-    if unsafe { skip_known_title_breakpoint(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
@@ -1525,48 +1449,6 @@ mod tests {
             emulate_as(EXCEPTION_ACCESS_VIOLATION, &clzero, 0, &mut xmm),
             None
         );
-    }
-
-    #[test]
-    fn only_the_known_ttd_breakpoint_with_matching_registers_is_resumable() {
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        context.Rsi = KNOWN_TITLE_TTD_KEY;
-        context.Rdi = KNOWN_TITLE_TTD_OWNER;
-
-        assert!(known_title_breakpoint(
-            KNOWN_TITLE_BREAKPOINT,
-            [0xcc, 0xe9],
-            &context,
-        ));
-        assert!(!known_title_breakpoint(
-            KNOWN_TITLE_BREAKPOINT,
-            [0xcc, 0xcc],
-            &context,
-        ));
-        assert!(!known_title_breakpoint(
-            "victory-image-other.dll+0x3e42541",
-            [0xcc, 0xe9],
-            &context,
-        ));
-        assert!(!known_title_breakpoint(
-            KNOWN_TITLE_BREAKPOINT,
-            [0x90, 0xe9],
-            &context,
-        ));
-
-        context.Rsi ^= 1;
-        assert!(!known_title_breakpoint(
-            KNOWN_TITLE_BREAKPOINT,
-            [0xcc, 0xe9],
-            &context,
-        ));
-        context.Rsi ^= 1;
-        context.Rdi ^= 1;
-        assert!(!known_title_breakpoint(
-            KNOWN_TITLE_BREAKPOINT,
-            [0xcc, 0xe9],
-            &context,
-        ));
     }
 
     #[test]
