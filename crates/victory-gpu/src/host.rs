@@ -1407,12 +1407,17 @@ fn create() -> windows::core::Result<Host> {
                 "wave32 compute/emulated-mesh lowering active for console wave64 shaders (WaveLaneCountMax=32)"
             );
         }
-        if crate::shadow::exact_pool_on() || crate::descriptor::host::skip_unused_twins_on() {
+        // Do not query exact_pool_on() while HOST.get_or_init(create)
+        // is running. On wave64 adapters its default path probes raw-twin
+        // descriptor support, and that probe calls host() again. Re-entering
+        // this OnceLock deadlocks startup before the direct queue is created.
+        // The exact-pool driver probe is deferred until the first descriptor
+        // use, after HOST has finished initialization.
+        if crate::descriptor::host::skip_unused_twins_on() {
             tracing::info!(
-                exact_pool = crate::shadow::exact_pool_on(),
-                skip_unused_twins = crate::descriptor::host::skip_unused_twins_on(),
+                skip_unused_twins = true,
                 max_wave = o1.WaveLaneCountMax,
-                "NVIDIA / wave32 exact-view pool switches active (VICTORY_EXACT_POOL, VICTORY_SKIP_UNUSED_TWINS)"
+                "NVIDIA / wave32 unused descriptor twins optimization active"
             );
         }
         let messages = debug
