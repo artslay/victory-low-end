@@ -41,11 +41,10 @@ const BASE_H: u32 = 148;
 /// Screen margin from the top-left corner in physical pixels.
 const PANEL_POS: u32 = 8;
 
-/// Top-centre "shaders loading" banner logical canvas dimensions (1x at <=1600p, 2x at 4K).
-/// The visible yellow-bordered pill shrinks tightly to the single-line text inside this canvas.
+/// Top-centre PSO progress panel dimensions (1x at <=1600p, 2x at 4K).
 const BANNER_W: u32 = 360;
-const BANNER_H: u32 = 19;
-/// Screen margin from the top edge for the loading banner in logical pixels.
+const BANNER_H: u32 = 38;
+/// Screen margin from the top edge for the PSO progress panel in logical pixels.
 const BANNER_TOP: u32 = 8;
 /// Show banner after pending pipeline count stays > 0 for at least this long.
 const BANNER_SHOW_DELAY: Duration = Duration::from_secs(1);
@@ -53,8 +52,12 @@ const BANNER_SHOW_DELAY: Duration = Duration::from_secs(1);
 const BANNER_HIDE_DELAY: Duration = Duration::from_secs(10);
 /// After the banner hides, re-show only if a later burst exceeds this count.
 const BANNER_RESHOW_THRESHOLD: u64 = 50;
-/// High-contrast dark backdrop for the loading banner.
-const BANNER_BG: [u8; 4] = [12, 14, 18, 226];
+/// Dark panel and blue progress meter (as in LARP's pipeline overlay).
+const BANNER_BG: [u8; 4] = [10, 12, 18, 242];
+const BANNER_EDGE: [u8; 4] = [42, 52, 70, 255];
+const BANNER_TRACK: [u8; 4] = [38, 45, 59, 255];
+const BANNER_FILL: [u8; 4] = [120, 170, 255, 255];
+const BANNER_VALUE: [u8; 4] = [145, 190, 255, 255];
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 128;
@@ -1094,27 +1097,48 @@ fn format_thousands(n: u64) -> String {
     out
 }
 
-/// Paints the compact single-line top-centre "shaders loading" banner onto a
-/// logical `BANNER_W x BANNER_H` canvas with the yellow-bordered box fitted
-/// tightly to the text width (transparent outside the box).
-fn paint_loading_banner(pending: u64) -> Canvas {
+/// Width of a progress meter, clamped to its track and calculated without
+/// overflowing when a batch contains a very large number of pipelines.
+fn pipeline_meter_width(made: u64, total: u64, width: u32) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    ((u128::from(made.min(total)) * u128::from(width)) / u128::from(total)) as u32
+}
+
+/// Paints the top-centre runtime PSO progress panel. The first row shows the
+/// completed and total pipeline counts; the second is a blue progress meter.
+fn paint_loading_banner(made: u64, total: u64) -> Canvas {
+    const PAD_X: u32 = 9;
+    const TEXT_Y: u32 = 5;
+    const TRACK_Y: u32 = 26;
+    const TRACK_H: u32 = 4;
     let mut c = Canvas::new(BANNER_W, BANNER_H, [0, 0, 0, 0]);
-    let line = format!(
-        "Shaders loading ({} left) - picture may look broken",
-        format_thousands(pending)
-    );
-    let text_w = |s: &str, px: u32| -> u32 {
-        let n = s.len() as u32;
-        if n == 0 { 0 } else { n * (GLYPH.0 + 1) * px - px }
+    c.rect(0, 0, BANNER_W, BANNER_H, BANNER_BG);
+    c.border(0, 0, BANNER_W, BANNER_H, BANNER_EDGE);
+
+    let title = "COMPILING PIPELINES";
+    let count = format!("{} / {}", format_thousands(made), format_thousands(total));
+    let text_width = |text: &str| -> u32 {
+        let n = text.len() as u32;
+        if n == 0 { 0 } else { n * (GLYPH.0 + 1) - 1 }
     };
-    let tw = text_w(&line, 1);
-    let box_w = (tw + 16).min(BANNER_W);
-    let box_x = BANNER_W.saturating_sub(box_w) / 2;
-    c.rect(box_x, 0, box_w, BANNER_H, BANNER_BG);
-    c.border(box_x, 0, box_w, BANNER_H, YELLOW);
-    let tx = box_x + box_w.saturating_sub(tw) / 2;
-    let ty = BANNER_H.saturating_sub(GLYPH.1) / 2;
-    c.text(tx, ty, 1, YELLOW, &line);
+    let count_width = text_width(&count);
+    c.text(PAD_X, TEXT_Y, 1, WHITE, title);
+    c.text(
+        BANNER_W.saturating_sub(PAD_X).saturating_sub(count_width),
+        TEXT_Y,
+        1,
+        BANNER_VALUE,
+        &count,
+    );
+
+    let track_width = BANNER_W.saturating_sub(PAD_X * 2);
+    c.rect(PAD_X, TRACK_Y, track_width, TRACK_H, BANNER_TRACK);
+    let filled = pipeline_meter_width(made, total, track_width);
+    if filled > 0 {
+        c.rect(PAD_X, TRACK_Y, filled, TRACK_H, BANNER_FILL);
+    }
     c
 }
 
@@ -1182,7 +1206,7 @@ impl LoadingBannerState {
 struct LoadingBanner {
     state: LoadingBannerState,
     last_paint: Option<Instant>,
-    last_count: u64,
+    last_progress: (u64, u64),
     buffers: Option<Buffers>,
     failed: bool,
 }
@@ -1192,7 +1216,7 @@ impl LoadingBanner {
         Self {
             state: LoadingBannerState::new(now),
             last_paint: None,
-            last_count: u64::MAX,
+            last_progress: (u64::MAX, u64::MAX),
             buffers: None,
             failed: false,
         }
@@ -1209,23 +1233,27 @@ impl LoadingBanner {
         if !banner_enabled() || self.failed {
             return;
         }
-        // Single lock-free atomic load of pipelines queued + currently compiling.
-        let count = crate::pipeline::making();
+        // Read the current PSO batch: completed, total and still pending.
+        let (made, total, pending) = crate::pipeline::progress();
         let now = Instant::now();
-        let transition = self.state.update(now, count);
+        let transition = self.state.update(now, pending);
         match transition {
             Some(BannerTransition::Shown) => {
                 tracing::info!(
-                    pending = count,
+                    made,
+                    total,
+                    pending,
                     elapsed_s = format_args!("{:.1}", now.saturating_duration_since(self.state.started).as_secs_f64()),
-                    "shaders still loading banner shown (VICTORY_LOADING_BANNER=0 to disable)"
+                    "pipeline compilation progress banner shown (VICTORY_LOADING_BANNER=0 to disable)"
                 );
             }
             Some(BannerTransition::Hidden) => {
                 tracing::info!(
-                    pending = count,
+                    made,
+                    total,
+                    pending,
                     elapsed_s = format_args!("{:.1}", now.saturating_duration_since(self.state.started).as_secs_f64()),
-                    "shaders still loading banner hidden"
+                    "pipeline compilation progress banner hidden"
                 );
             }
             None => {}
@@ -1250,18 +1278,18 @@ impl LoadingBanner {
             need_paint = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
-        if !need_paint && count != self.last_count {
+        if !need_paint && (made, total) != self.last_progress {
             let due = self
                 .last_paint
-                .is_none_or(|t| now.saturating_duration_since(t) >= EVERY || count == 0);
+                .is_none_or(|t| now.saturating_duration_since(t) >= EVERY || pending == 0);
             if due {
                 need_paint = true;
             }
         }
         if need_paint {
-            let canvas = paint_loading_banner(count);
+            let canvas = paint_loading_banner(made, total);
             buffers.write_canvas(&canvas);
-            self.last_count = count;
+            self.last_progress = (made, total);
             self.last_paint = Some(now);
         }
         let (w, _) = buffers.dims();
@@ -1500,25 +1528,37 @@ mod tests {
         assert_eq!(format_thousands(12_345), "12,345");
         assert_eq!(format_thousands(1_234_567), "1,234,567");
 
-        let canvas = paint_loading_banner(1_234);
+        let made = 51_455;
+        let total = 60_619;
+        let canvas = paint_loading_banner(made, total);
         assert_eq!((canvas.w as u32, canvas.h as u32), (BANNER_W, BANNER_H));
-        // Compact single-line pill must fit cleanly at 1280x720 with wide margin from top-left HUD (x = 8..288).
-        let line = "Shaders loading (1,234 left) - picture may look broken";
-        let expected_box_w = ((line.len() as u32) * (GLYPH.0 + 1) - 1 + 16).min(BANNER_W);
-        let expected_box_x = BANNER_W.saturating_sub(expected_box_w) / 2;
-        assert!(expected_box_w < BANNER_W, "pill should fit tightly inside canvas");
+        assert_eq!(pipeline_meter_width(0, total, BANNER_W - 18), 0);
+        assert_eq!(pipeline_meter_width(total / 2, total, BANNER_W - 18), (BANNER_W - 18) / 2);
+        assert_eq!(pipeline_meter_width(total, total, BANNER_W - 18), BANNER_W - 18);
+        assert_eq!(pipeline_meter_width(10, 0, BANNER_W - 18), 0);
+        assert_eq!(
+            format!("{} / {}", format_thousands(made), format_thousands(total)),
+            "51,455 / 60,619"
+        );
+
+        let title_width = ("COMPILING PIPELINES".len() as u32) * (GLYPH.0 + 1) - 1;
+        let count_width = ("51,455 / 60,619".len() as u32) * (GLYPH.0 + 1) - 1;
+        assert!(title_width + count_width + 24 < BANNER_W, "title and count must not overlap");
         let x0_720p = 1280u32.saturating_sub(BANNER_W) / 2;
-        assert!(x0_720p > PANEL_POS + BASE_W, "banner x0={x0_720p} overlaps top-left panel");
+        assert!(x0_720p > PANEL_POS + BASE_W, "banner x0={x0_720p} overlaps top-left HUD");
+        assert_eq!(canvas.rgba[0], BANNER_BG, "panel has a dark backdrop");
+        assert_eq!(
+            canvas.rgba[(26 * BANNER_W + 9) as usize],
+            BANNER_FILL,
+            "the filled meter starts at the left of its track"
+        );
         for scale in [1u32, 2] {
             let w = BANNER_W * scale;
             let h = BANNER_H * scale;
             let pitch = (w * 4).next_multiple_of(256) as usize;
             let packed = canvas.pack_rgba(scale, pitch);
             assert_eq!(packed.len(), pitch * h as usize);
-            // Outside the fitted box is transparent; box border is yellow.
-            assert_eq!(packed[3], 0, "margin outside fitted pill should be transparent");
-            let bx = (expected_box_x * scale * 4) as usize;
-            assert_eq!(&packed[bx..bx + 4], &YELLOW);
+            assert_eq!(&packed[..4], &BANNER_BG);
         }
     }
 
