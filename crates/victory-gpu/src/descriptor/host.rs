@@ -170,6 +170,25 @@ impl Made {
     }
 }
 
+/// Null descriptor types we can identify without retaining the full view.
+const NULL_KIND_OTHER: u8 = 0;
+const NULL_KIND_CBV: u8 = 1;
+const NULL_KIND_BUF_SRV: u8 = 2;
+const NULL_KIND_BUF_UAV: u8 = 3;
+const NULL_KIND_DEFAULT_SRV: u8 = 4;
+
+fn null_kind_for(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Constant(..) => NULL_KIND_CBV,
+        View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
+        View::Placed(true, resource, _) if resource[0] == 1 => NULL_KIND_BUF_UAV,
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_UAV,
+        _ => NULL_KIND_OTHER,
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -197,6 +216,9 @@ pub(crate) struct HostHeap {
     written: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
+    /// Null descriptor kind resident in each title slot. Protected by the
+    /// corresponding Made lock; repeated buffer/CBV nulls can skip driver calls.
+    null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
@@ -2150,6 +2172,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
+            null_kind: (0..count + extra)
+                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
@@ -3705,6 +3730,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.set_null_kind(to, NULL_KIND_OTHER);
         self.note_written(to);
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
@@ -3719,17 +3745,28 @@ impl HostHeap {
         let _ = to;
     }
 
+    fn set_null_kind(&self, to: u32, kind: u8) {
+        if let Some(slot) = self.null_kind.get(to as usize) {
+            slot.store(kind, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn put_null_view(&self, to: u32) {
         self.note_written(to);
         null_view(self.cpu(to));
+        self.set_null_kind(to, NULL_KIND_DEFAULT_SRV);
     }
 
     fn put_null_buffer(&self, to: u32) {
         self.note_written(to);
         null_buffer_view(self.cpu(to));
+        // This helper also clears raw twins, so do not claim a typed
+        // main-slot null kind for it.
+        self.set_null_kind(to, NULL_KIND_OTHER);
     }
 
     fn put_null_raw_uav(&self, to: u32) {
+        self.set_null_kind(to, NULL_KIND_OTHER);
         self.note_written(to);
         if !copy_cached_null(self.cpu(to), NULL_RAW_UAV) {
             null_raw_uav_at(self.at(to));
@@ -3740,6 +3777,7 @@ impl HostHeap {
     fn put_null_for(&self, view: &View, to: u32) {
         self.note_written(to);
         null_for(view, self.cpu(to));
+        self.set_null_kind(to, null_kind_for(view));
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -4210,6 +4248,7 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
+        self.set_null_kind(to, NULL_KIND_OTHER);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -4516,7 +4555,16 @@ impl HostHeap {
                 {
                     flash_diag::note(flash_diag::Event::NullEvicted);
                 }
-                self.put_null_for(&view, index);
+                let wanted = null_kind_for(&view);
+                let already_null = crate::perf_flags::opt_view_mirror()
+                    && shown == 0
+                    && wanted != NULL_KIND_OTHER
+                    && self.null_kind.get(index as usize).is_some_and(|kind| {
+                        kind.load(std::sync::atomic::Ordering::Relaxed) == wanted
+                    });
+                if !already_null {
+                    self.put_null_for(&view, index);
+                }
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
