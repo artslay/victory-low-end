@@ -27,8 +27,9 @@
 //! bit 7 of the handle's open flags); a movie that loops is left to the
 //! library unless the switch is `all`.
 //!
-//! Values of `VICTORY_SKIP_MOVIES`: unset, empty or `0` is off, `1` skips
-//! movies that do not loop, `all` skips those that loop as well (once each).
+//! Values of `VICTORY_SKIP_MOVIES`: unset, empty or `0` is off, `first` skips
+//! only the first non-looping movie, `1` skips every non-looping movie, and
+//! `all` also sends looping movies to their last frame once each.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -603,6 +604,7 @@ mod tests {
                 "next 1000",
                 "loop 2000 0",
                 "goto 2000 ffffffff 0",
+                "next 2000",
                 "loop 1000 0",
                 "wait 1000",
                 "next 1000"
