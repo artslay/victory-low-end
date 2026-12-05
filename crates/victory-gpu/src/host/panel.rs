@@ -1082,20 +1082,6 @@ impl Buffers {
     }
 }
 
-/// Formats `n` with ASCII thousands commas (`1234` -> `"1,234"`).
-fn format_thousands(n: u64) -> String {
-    let raw = n.to_string();
-    let len = raw.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// The 5x9 source glyphs used by LARP's overlay for this panel's ASCII
 /// title, digits, separator and spaces. Scale2x smooths them to 10x18.
 fn pipeline_glyph_rows(c: char) -> [u8; 9] {
