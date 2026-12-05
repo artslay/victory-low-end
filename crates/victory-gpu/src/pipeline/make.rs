@@ -553,42 +553,30 @@ fn screens_first() -> bool {
 static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipeline jobs completed or rejected since process start.
 static FINISHED: AtomicU64 = AtomicU64::new(0);
-/// FINISHED at the beginning of the current non-empty batch.
-static BATCH_FROM: AtomicU64 = AtomicU64::new(0);
-/// Number of jobs added to the current batch (a stable denominator for the UI).
-static BATCH_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// Serializes a new batch's baseline and first WAITING increment.
-static PROGRESS_LOCK: Mutex<()> = Mutex::new(());
+/// Unique PSO jobs queued since process start; the progress denominator never
+/// resets when the worker queue briefly becomes empty.
+static TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Accounts for one newly queued pipeline. A batch starts when the queue
-/// goes from empty to non-empty; subsequent jobs join that same batch.
+/// Accounts for one newly queued pipeline. Returns the current queue depth
+/// for the existing peak/back-pressure diagnostics.
 fn begin_progress_item() -> u64 {
-    let _progress = PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if WAITING.load(Ordering::Relaxed) == 0 {
-        BATCH_FROM.store(FINISHED.load(Ordering::Relaxed), Ordering::Relaxed);
-        BATCH_TOTAL.store(0, Ordering::Relaxed);
-    }
-    BATCH_TOTAL.fetch_add(1, Ordering::Relaxed);
+    TOTAL.fetch_add(1, Ordering::Relaxed);
     WAITING.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Marks one job finished, including a compiler failure that has been
-/// quarantined. FINISHED is advanced before WAITING reaches zero so a new
-/// batch cannot inherit the previous batch's completed count.
+/// quarantined.
 fn finish_progress_item() -> u64 {
     FINISHED.fetch_add(1, Ordering::Relaxed);
     WAITING.fetch_sub(1, Ordering::Relaxed) - 1
 }
 
-/// (made, total, pending) for the current queue batch. This is a
-/// lock-free snapshot used by the in-game pipeline progress overlay.
+/// (made, total, pending) since process start. This is a lock-free snapshot
+/// used by the in-game pipeline progress overlay.
 pub(crate) fn progress() -> (u64, u64, u64) {
     let pending = WAITING.load(Ordering::Relaxed);
-    let total = BATCH_TOTAL.load(Ordering::Relaxed);
-    let made = FINISHED
-        .load(Ordering::Relaxed)
-        .saturating_sub(BATCH_FROM.load(Ordering::Relaxed))
-        .min(total);
+    let total = TOTAL.load(Ordering::Relaxed);
+    let made = FINISHED.load(Ordering::Relaxed).min(total);
     (made, total, pending)
 }
 
