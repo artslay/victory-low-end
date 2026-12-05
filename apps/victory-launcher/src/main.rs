@@ -92,6 +92,8 @@ mod app {
     const ID_FRAMEGEN_LABEL: u16 = 16;
     const ID_FRAMEGEN: u16 = 17;
     const ID_SKIP_MOVIES: u16 = 18;
+    const ID_RENDER_SCALE_LABEL: u16 = 19;
+    const ID_RENDER_SCALE: u16 = 20;
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -259,6 +261,7 @@ mod app {
         game_edit: Hwnd,
         console_combo: Hwnd,
         output_combo: Hwnd,
+        render_scale_combo: Hwnd,
         watchdog_check: Hwnd,
         framegen_combo: Hwnd,
         skip_movies_check: Hwnd,
@@ -432,7 +435,8 @@ mod app {
         }
         for id in [
             ID_TITLE, ID_GAME_LABEL, ID_GAME, ID_BROWSE, ID_CONSOLE_LABEL,
-            ID_CONSOLE, ID_OUTPUT_LABEL, ID_OUTPUT, ID_WATCHDOG, ID_PRECOMPILE,
+            ID_CONSOLE, ID_OUTPUT_LABEL, ID_OUTPUT, ID_RENDER_SCALE_LABEL,
+            ID_RENDER_SCALE, ID_WATCHDOG, ID_PRECOMPILE,
             ID_FRAMEGEN_LABEL, ID_FRAMEGEN, ID_SKIP_MOVIES,
             ID_LAUNCH, ID_STATUS, ID_LOG_LABEL, ID_LOG,
         ] {
@@ -457,6 +461,10 @@ mod app {
         state.output_combo = control(state, ID_OUTPUT, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 0);
         for mode in ["1280x720", "1664x936", "1920x1080", "2560x1440"] { add_combo(state.output_combo, mode); }
         unsafe { SendMessageW(state.output_combo, CB_SETCURSEL, 2, 0); }
+        control(state, ID_RENDER_SCALE_LABEL, "STATIC", "Масштаб рендера:", 0, 0);
+        state.render_scale_combo = control(state, ID_RENDER_SCALE, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 0);
+        for scale in ["67% (по умолчанию)", "75%", "85%", "100%"] { add_combo(state.render_scale_combo, scale); }
+        unsafe { SendMessageW(state.render_scale_combo, CB_SETCURSEL, 0, 0); }
         state.watchdog_check = control(state, ID_WATCHDOG, "BUTTON", "RAM watchdog (защита от нехватки памяти)", BS_AUTOCHECKBOX, 0);
         unsafe { SendMessageW(state.watchdog_check, BM_SETCHECK, BST_CHECKED as usize, 0); }
         control(state, ID_FRAMEGEN_LABEL, "STATIC", "Генерация кадров:", 0, 0);
@@ -518,7 +526,9 @@ mod app {
         move_control(state, ID_CONSOLE, margin + 82, 124, 180, 160);
         move_control(state, ID_OUTPUT_LABEL, margin + 285, 128, 82, 22);
         move_control(state, ID_OUTPUT, margin + 370, 124, 150, 160);
-        move_control(state, ID_WATCHDOG, margin, 168, 310, 24);
+        move_control(state, ID_RENDER_SCALE_LABEL, margin, 168, 120, 22);
+        move_control(state, ID_RENDER_SCALE, margin + 124, 164, 135, 160);
+        move_control(state, ID_WATCHDOG, margin + 280, 168, 430, 24);
         move_control(state, ID_FRAMEGEN_LABEL, margin, 199, 125, 22);
         move_control(state, ID_FRAMEGEN, margin + 130, 195, 220, 160);
         move_control(state, ID_SKIP_MOVIES, margin + 365, 199, 350, 24);
@@ -757,11 +767,22 @@ mod app {
             }
         }
         let display_mode = combo_text(state.output_combo);
+        let render_scale_mode = combo_index(state.render_scale_combo);
         let framegen_mode = combo_index(state.framegen_combo);
         if !["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
             error_box(state.hwnd, "Не удалось прочитать выбранное разрешение. Выберите значение в списке и повторите запуск.");
             return;
         }
+        let render_scale = match render_scale_mode {
+            0 => None, // Keep the title's verified native default: 2/3.
+            1 => Some("0.75"),
+            2 => Some("0.85"),
+            3 => Some("1.0"),
+            _ => {
+                error_box(state.hwnd, "Не удалось прочитать масштаб рендера. Выберите значение в списке и повторите запуск.");
+                return;
+            }
+        };
         command.env("VICTORY_CONFIG", &config)
             .env("VICTORY_GAME_DIR", game_dir)
             .env("VICTORY_CACHE_DIR", &cache)
@@ -771,8 +792,10 @@ mod app {
             .env("VICTORY_MEMORY_CARD_MB", "512")
             .env("VICTORY_COMPILER_GUARD", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
-            .env("VICTORY_OUTPUT", &display_mode)
-            .env("VICTORY_WINDOW_MAX", &display_mode);
+            .env("VICTORY_OUTPUT", &display_mode);
+        if let Some(scale) = render_scale {
+            command.env("VICTORY_RENDER_SCALE", scale);
+        }
         // Series S defaults to the title's FidelityFX (upscaler kind 7),
         // whose console-native passes are not supported by this host path.
         // Kind 6 keeps the title's own upscaler and avoids entering FSR4.
@@ -810,7 +833,14 @@ mod app {
                 state.watchdog_triggered = false;
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
-                append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
+                append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
+                append_log(state, &format!("Масштаб рендера: {}", match render_scale_mode {
+                    0 => "67% (встроенный режим)",
+                    1 => "75%",
+                    2 => "85%",
+                    3 => "100%",
+                    _ => "неизвестен",
+                }));
                 append_log(state, match framegen_mode {
                     1 => "Frame Generation: same-card 2x; отображаемые кадры интерполируются, simulation FPS не меняется.",
                     2 => "Frame Generation: same-card 3x; отображаемые кадры интерполируются, simulation FPS не меняется.",
@@ -970,7 +1000,8 @@ mod app {
         let state = AppState {
             hwnd: std::ptr::null_mut(), instance, game_edit: std::ptr::null_mut(),
             console_combo: std::ptr::null_mut(), output_combo: std::ptr::null_mut(),
-            watchdog_check: std::ptr::null_mut(), framegen_combo: std::ptr::null_mut(),
+            render_scale_combo: std::ptr::null_mut(), watchdog_check: std::ptr::null_mut(),
+            framegen_combo: std::ptr::null_mut(),
             skip_movies_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
