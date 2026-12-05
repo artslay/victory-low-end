@@ -653,13 +653,32 @@ mod app {
         checked && profile_index == 0usize
     }
 
+    fn without_verbatim_prefix(value: &str) -> String {
+        let Some(path) = value.strip_prefix("\\\\?\\") else {
+            return value.to_owned();
+        };
+        if let Some(unc) = path.strip_prefix("UNC\\") {
+            format!("\\\\{unc}")
+        } else {
+            path.to_owned()
+        }
+    }
+
     fn selected_fsr_dir(state: &AppState) -> Result<PathBuf, String> {
         let entered = get_text(state.fsr_dir_edit);
-        let text = entered.trim();
+        let text = entered.trim().trim_matches('"');
         if text.is_empty() {
             return Err("Для AMD FSR укажите каталог SDK, в котором находятся amd_fidelityfx_loader_dx12.dll и amd_fidelityfx_upscaler_dx12.dll.".to_owned());
         }
-        let dir = PathBuf::from(text);
+
+        // Do not call canonicalize() here: on Windows it adds the \\?\ verbatim
+        // prefix. Keep the normal drive/UNC form for AMD's DLL loader.
+        let entered_path = PathBuf::from(without_verbatim_prefix(text));
+        let dir = if entered_path.is_absolute() {
+            entered_path
+        } else {
+            state.root.join(entered_path)
+        };
         let loader = dir.join("amd_fidelityfx_loader_dx12.dll");
         let upscaler = dir.join("amd_fidelityfx_upscaler_dx12.dll");
         if !loader.is_file() {
@@ -668,7 +687,36 @@ mod app {
         if !upscaler.is_file() {
             return Err(format!("Не найден FSR upscaler provider:\n{}", upscaler.display()));
         }
-        Ok(dir.canonicalize().unwrap_or(dir))
+        Ok(dir)
+    }
+
+    #[cfg(test)]
+    mod fsr_path_tests {
+        use super::without_verbatim_prefix;
+
+        #[test]
+        fn strips_extended_drive_prefix() {
+            assert_eq!(
+                without_verbatim_prefix(r"\\?\G:\GTA.6.Recomp-InsaneRamZes\victory\fidelityfx"),
+                r"G:\GTA.6.Recomp-InsaneRamZes\victory\fidelityfx"
+            );
+        }
+
+        #[test]
+        fn converts_extended_unc_prefix() {
+            assert_eq!(
+                without_verbatim_prefix(r"\\?\UNC\server\share\fsr"),
+                r"\\server\share\fsr"
+            );
+        }
+
+        #[test]
+        fn leaves_regular_paths_unchanged() {
+            assert_eq!(
+                without_verbatim_prefix(r"G:\Games\fidelityfx"),
+                r"G:\Games\fidelityfx"
+            );
+        }
     }
 
     fn combo_text(hwnd: Hwnd) -> String {
