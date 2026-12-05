@@ -94,6 +94,11 @@ mod app {
     const ID_SKIP_MOVIES: u16 = 18;
     const ID_RENDER_SCALE_LABEL: u16 = 19;
     const ID_RENDER_SCALE: u16 = 20;
+    const ID_AMBIENT: u16 = 21;
+    const ID_FSR: u16 = 22;
+    const ID_FSR_DIR_LABEL: u16 = 23;
+    const ID_FSR_DIR: u16 = 24;
+    const ID_FSR_BROWSE: u16 = 25;
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -265,6 +270,10 @@ mod app {
         watchdog_check: Hwnd,
         framegen_combo: Hwnd,
         skip_movies_check: Hwnd,
+        ambient_check: Hwnd,
+        fsr_check: Hwnd,
+        fsr_dir_edit: Hwnd,
+        fsr_browse: Hwnd,
         launch_button: Hwnd,
         precompile_button: Hwnd,
         status: Hwnd,
@@ -438,6 +447,7 @@ mod app {
             ID_CONSOLE, ID_OUTPUT_LABEL, ID_OUTPUT, ID_RENDER_SCALE_LABEL,
             ID_RENDER_SCALE, ID_WATCHDOG, ID_PRECOMPILE,
             ID_FRAMEGEN_LABEL, ID_FRAMEGEN, ID_SKIP_MOVIES,
+            ID_AMBIENT, ID_FSR, ID_FSR_DIR_LABEL, ID_FSR_DIR, ID_FSR_BROWSE,
             ID_LAUNCH, ID_STATUS, ID_LOG_LABEL, ID_LOG,
         ] {
             let hwnd = unsafe { GetDlgItem(state.hwnd, i32::from(id)) };
@@ -475,6 +485,16 @@ mod app {
         unsafe { SendMessageW(state.framegen_combo, CB_SETCURSEL, 0, 0); }
         state.skip_movies_check = control(state, ID_SKIP_MOVIES, "BUTTON", "Пропустить первый вступительный ролик (Bink)", BS_AUTOCHECKBOX, 0);
         unsafe { SendMessageW(state.skip_movies_check, BM_SETCHECK, BST_UNCHECKED as usize, 0); }
+        state.ambient_check = control(state, ID_AMBIENT, "BUTTON", "Непрямое освещение (ambient light)", BS_AUTOCHECKBOX, 0);
+        unsafe { SendMessageW(state.ambient_check, BM_SETCHECK, BST_UNCHECKED as usize, 0); }
+        state.fsr_check = control(state, ID_FSR, "BUTTON", "AMD FSR (host bridge)", BS_AUTOCHECKBOX, 0);
+        unsafe { SendMessageW(state.fsr_check, BM_SETCHECK, BST_UNCHECKED as usize, 0); }
+        control(state, ID_FSR_DIR_LABEL, "STATIC", "Каталог AMD FSR SDK:", 0, 0);
+        state.fsr_dir_edit = control(state, ID_FSR_DIR, "EDIT", "", WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
+        state.fsr_browse = control(state, ID_FSR_BROWSE, "BUTTON", "Выбрать loader...", 0, 0);
+        if let Some(dir) = std::env::var_os("VICTORY_FIDELITYFX_DIR") {
+            set_text(state.fsr_dir_edit, &PathBuf::from(dir).to_string_lossy());
+        }
         state.precompile_button = control(state, ID_PRECOMPILE, "BUTTON", "Компиляция шейдеров", 0, 0);
         state.launch_button = control(state, ID_LAUNCH, "BUTTON", "Запустить игру", 0, 0);
         state.status = control(state, ID_STATUS, "STATIC", "Готово к запуску", 0, 0);
@@ -533,12 +553,17 @@ mod app {
         move_control(state, ID_FRAMEGEN_LABEL, margin, 199, 125, 22);
         move_control(state, ID_FRAMEGEN, margin + 130, 195, 220, 160);
         move_control(state, ID_SKIP_MOVIES, margin + 365, 199, 350, 24);
-        move_control(state, ID_PRECOMPILE, margin, 232, 190, 36);
-        move_control(state, ID_LAUNCH, width - margin - 180, 232, 180, 36);
-        move_control(state, ID_STATUS, margin, 275, width - margin * 2, 24);
-        move_control(state, ID_PROGRESS, margin, 302, width - margin * 2, 12);
-        move_control(state, ID_LOG_LABEL, margin, 321, width - margin * 2, 20);
-        move_control(state, ID_LOG, margin, 344, width - margin * 2, (height - 361).max(64));
+        move_control(state, ID_AMBIENT, margin, 232, 300, 24);
+        move_control(state, ID_FSR, margin + 315, 232, 260, 24);
+        move_control(state, ID_FSR_DIR_LABEL, margin, 264, 112, 22);
+        move_control(state, ID_FSR_DIR, margin + 118, 260, (width - margin * 2 - 118 - 112).max(180), 30);
+        move_control(state, ID_FSR_BROWSE, width - margin - 112, 259, 112, 32);
+        move_control(state, ID_PRECOMPILE, margin, 302, 190, 36);
+        move_control(state, ID_LAUNCH, width - margin - 180, 302, 180, 36);
+        move_control(state, ID_STATUS, margin, 345, width - margin * 2, 24);
+        move_control(state, ID_PROGRESS, margin, 372, width - margin * 2, 12);
+        move_control(state, ID_LOG_LABEL, margin, 391, width - margin * 2, 20);
+        move_control(state, ID_LOG, margin, 414, width - margin * 2, (height - 431).max(64));
     }
 
     fn find_root(start: &Path) -> PathBuf {
@@ -597,12 +622,51 @@ mod app {
 
     fn update_render_scale_availability(state: &AppState) {
         // Both Series profiles use the same signature-checked native-scale
-        // hook. Keep the current selection when switching profiles.
+        // hook. The FSR bridge is offered only for Series S, where the title
+        // normally selects FidelityFX and the host upscaler can replace it.
+        let series_s = combo_index(state.console_combo) == 0;
+        let fsr_selected = unsafe {
+            SendMessageW(state.fsr_check, BM_GETCHECK, 0, 0) == BST_CHECKED
+        };
         unsafe {
             EnableWindow(state.render_scale_combo, 1);
-            let label = GetDlgItem(state.hwnd, i32::from(ID_RENDER_SCALE_LABEL));
-            EnableWindow(label, 1);
+            let scale_label = GetDlgItem(state.hwnd, i32::from(ID_RENDER_SCALE_LABEL));
+            EnableWindow(scale_label, 1);
+            let enabled = i32::from(series_s);
+            EnableWindow(state.fsr_check, enabled);
+            let path_enabled = i32::from(series_s && fsr_selected);
+            EnableWindow(state.fsr_dir_edit, path_enabled);
+            EnableWindow(state.fsr_browse, path_enabled);
+            let fsr_label = GetDlgItem(state.hwnd, i32::from(ID_FSR_DIR_LABEL));
+            EnableWindow(fsr_label, path_enabled);
         }
+    }
+
+    fn ambient_enabled(state: &AppState) -> bool {
+        unsafe { SendMessageW(state.ambient_check, BM_GETCHECK, 0, 0) == BST_CHECKED }
+    }
+
+    fn fsr_enabled(state: &AppState) -> bool {
+        unsafe { SendMessageW(state.fsr_check, BM_GETCHECK, 0, 0) == BST_CHECKED }
+            && combo_index(state.console_combo) == 0
+    }
+
+    fn selected_fsr_dir(state: &AppState) -> Result<PathBuf, String> {
+        let entered = get_text(state.fsr_dir_edit);
+        let text = entered.trim();
+        if text.is_empty() {
+            return Err("Для AMD FSR укажите каталог SDK, в котором находятся amd_fidelityfx_loader_dx12.dll и amd_fidelityfx_upscaler_dx12.dll.".to_owned());
+        }
+        let dir = PathBuf::from(text);
+        let loader = dir.join("amd_fidelityfx_loader_dx12.dll");
+        let upscaler = dir.join("amd_fidelityfx_upscaler_dx12.dll");
+        if !loader.is_file() {
+            return Err(format!("Не найден AMD FidelityFX API loader:\n{}", loader.display()));
+        }
+        if !upscaler.is_file() {
+            return Err(format!("Не найден FSR upscaler provider:\n{}", upscaler.display()));
+        }
+        dir.canonicalize().or(Ok(dir)).map_err(|e| format!("Не удалось открыть каталог AMD FSR: {e}"))
     }
 
     fn combo_text(hwnd: Hwnd) -> String {
