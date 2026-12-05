@@ -376,7 +376,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> bool {
     if let Some(s) = asked_ffx_scale() {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
     }
-    if let Some(kind) = asked_upscaler() {
+    // With the host FidelityFX bridge the title picker is changed by
+    // apps/victory/title_patch's unique executable-section signature scan.
+    // Do not patch the same instruction here first: that would consume the
+    // original pattern and make the signature-scanned bridge hook refuse it.
+    let host_fsr = std::env::var_os("VICTORY_FSR_PC").is_some_and(|v| v == "1");
+    if !host_fsr && let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
 
