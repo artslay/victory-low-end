@@ -230,6 +230,51 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
     }
 }
 
+/// The title's TTD stores: record the host API result, not only the path
+/// translation, so a failed open is distinguishable from a later title assert.
+fn ttd_path_text(path: *const u16) -> Option<String> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: callers pass the same NUL-terminated path already accepted by wide().
+    let text = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    };
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("\\ttdb\\") || lower.ends_with(".ttpf")).then_some(text)
+}
+
+fn trace_ttd_open(
+    api: &'static str,
+    title_path: *const u16,
+    host_path: *const u16,
+    handle: Handle,
+    error: u32,
+) {
+    let title = ttd_path_text(title_path);
+    let host = ttd_path_text(host_path);
+    let Some(path) = title.as_ref().or(host.as_ref()) else {
+        return;
+    };
+    if handle as isize == -1 {
+        tracing::warn!(
+            api,
+            path,
+            host = host.as_deref().unwrap_or(""),
+            error,
+            "title TTD file open failed"
+        );
+    } else {
+        tracing::info!(
+            api,
+            path,
+            host = host.as_deref().unwrap_or(""),
+            "title TTD file opened"
+        );
+    }
+}
+
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
 fn narrow(path: *const c_char) -> Option<Vec<u16>> {
@@ -284,7 +329,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -292,7 +337,12 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    // Preserve the host's last-error value across diagnostic logging.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    trace_ttd_open("CreateFileW", p.0, p.ptr(), handle, error);
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    handle
 }
 
 pub extern "system" fn CreateFileA(
@@ -306,7 +356,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
                 share,
@@ -314,7 +364,11 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            trace_ttd_open("CreateFileA", p.as_ptr(), p.as_ptr(), handle, error);
+            unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+            handle
         }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -339,13 +393,17 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    trace_ttd_open("CreateFile2", p.0, p.ptr(), handle, error);
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
