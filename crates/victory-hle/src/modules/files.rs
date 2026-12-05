@@ -160,7 +160,10 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+    // The host root may already use the extended-path prefix, even for
+    // short paths. That prefix disables Windows' normal handling of dot
+    // components, so normalize every path returned in verbatim form.
+    if !prefix.is_empty() || root.starts_with(&VERBATIM) || root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
         return Some(out);
@@ -885,6 +888,19 @@ mod tests {
 
     /// A title run by its file name alone has an empty folder: the drive
     /// over it is the current directory, not the current drive's root.
+    #[test]
+    fn short_paths_on_verbatim_roots_resolve_dot_components() {
+        let root = Path::new(r"\\?\C:\VIctoryPathNormalization");
+        let letter = mount(root).unwrap();
+        let title_path = format!(r"{letter}:\.\data\ttdb\graphics\ttdb_graphics.ttpf");
+        let translated = translate(&w(&title_path)[..title_path.encode_utf16().count()])
+            .map(|path| text(&path));
+        assert_eq!(
+            translated,
+            Some(r"\\?\C:\VIctoryPathNormalization\data\ttdb\graphics\ttdb_graphics.ttpf".into())
+        );
+    }
+
     #[test]
     fn an_empty_root_is_the_current_directory() {
         let letter = mount(Path::new("")).unwrap();
