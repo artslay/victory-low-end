@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -50,7 +51,9 @@ const PAST_THE_END: u32 = u32::MAX;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipMode {
     Off,
-    /// Movies the title has not flagged to loop.
+    /// Only the first movie the title has explicitly marked as non-looping.
+    FirstNonLooping,
+    /// Every movie the title has not flagged to loop.
     NonLooping,
     /// Every movie.
     All,
@@ -61,6 +64,7 @@ impl SkipMode {
     pub fn parse(value: &str) -> Option<SkipMode> {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" | "false" | "no" => Some(SkipMode::Off),
+            "first" => Some(SkipMode::FirstNonLooping),
             "1" | "on" | "true" | "yes" => Some(SkipMode::NonLooping),
             "all" => Some(SkipMode::All),
             _ => None,
@@ -75,7 +79,7 @@ impl SkipMode {
         let value = value.to_string_lossy();
         SkipMode::parse(&value).unwrap_or_else(|| {
             tracing::warn!(
-                "{SWITCH}={value} is not understood (use 0, 1 or all); movies play in full"
+                "{SWITCH}={value} is not understood (use first, 1 or all); movies play in full"
             );
             SkipMode::Off
         })
@@ -86,7 +90,7 @@ impl SkipMode {
     pub fn skips(self, looping: Option<bool>) -> bool {
         match self {
             SkipMode::Off => false,
-            SkipMode::NonLooping => looping == Some(false),
+            SkipMode::FirstNonLooping | SkipMode::NonLooping => looping == Some(false),
             SkipMode::All => true,
         }
     }
@@ -146,6 +150,8 @@ struct Movie {
     looping: Option<bool>,
     /// The title has asked `BinkWait` about it: it is paced by the clock.
     paced: bool,
+    /// Selected as the one startup movie to skip.
+    selected: bool,
     /// Already sent to its last frame.
     jumped: bool,
 }
@@ -156,6 +162,8 @@ pub struct Skipper {
     mode: SkipMode,
     api: Api,
     movies: Mutex<HashMap<usize, Movie>>,
+    /// Claims the one-shot first non-looping movie skip.
+    first_claimed: AtomicBool,
 }
 
 impl Skipper {
@@ -164,6 +172,7 @@ impl Skipper {
             mode,
             api,
             movies: Mutex::new(HashMap::new()),
+            first_claimed: AtomicBool::new(false),
         }
     }
 
@@ -234,7 +243,28 @@ impl Skipper {
             // A movie that loops, once sent to its last frame, plays on at
             // the library's pace.
             let resumed = movie.jumped && movie.looping == Some(true);
-            if self.mode.skips(movie.looping) && !resumed {
+            let should_skip = match self.mode {
+                SkipMode::Off => false,
+                SkipMode::FirstNonLooping => {
+                    if movie.selected {
+                        true
+                    } else if movie.looping == Some(false)
+                        && self
+                            .first_claimed
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        movie.selected = true;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SkipMode::NonLooping | SkipMode::All => {
+                    self.mode.skips(movie.looping) && !resumed
+                }
+            };
+            if should_skip {
                 return 0;
             }
         }
@@ -280,12 +310,19 @@ impl Skipper {
     /// per movie, for one that is skipped and paced by the clock.
     fn take_jump(&self, bink: Bink) -> bool {
         let mut movies = self.movies();
-        match movies.get_mut(&(bink as usize)) {
-            Some(movie) if movie.paced && !movie.jumped && self.mode.skips(movie.looping) => {
-                movie.jumped = true;
-                true
-            }
-            _ => false,
+        let Some(movie) = movies.get_mut(&(bink as usize)) else {
+            return false;
+        };
+        let eligible = match self.mode {
+            SkipMode::Off => false,
+            SkipMode::FirstNonLooping => movie.selected,
+            SkipMode::NonLooping | SkipMode::All => self.mode.skips(movie.looping),
+        };
+        if movie.paced && !movie.jumped && eligible {
+            movie.jumped = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -492,12 +529,17 @@ mod tests {
     }
 
     const MOVIE: Bink = 0x1000 as Bink;
+    const SECOND_MOVIE: Bink = 0x2000 as Bink;
 
     #[test]
     fn switch_values() {
         for off in ["", "0", "off", " 0 ", "False"] {
             assert_eq!(SkipMode::parse(off), Some(SkipMode::Off), "{off:?}");
         }
+        assert_eq!(
+            SkipMode::parse("first"),
+            Some(SkipMode::FirstNonLooping)
+        );
         for on in ["1", "on", "true", "YES"] {
             assert_eq!(SkipMode::parse(on), Some(SkipMode::NonLooping), "{on:?}");
         }
@@ -512,6 +554,9 @@ mod tests {
         assert!(!SkipMode::Off.skips(Some(false)));
         assert!(!SkipMode::Off.skips(Some(true)));
         assert!(!SkipMode::Off.skips(None));
+        assert!(SkipMode::FirstNonLooping.skips(Some(false)));
+        assert!(!SkipMode::FirstNonLooping.skips(Some(true)));
+        assert!(!SkipMode::FirstNonLooping.skips(None));
         assert!(SkipMode::NonLooping.skips(Some(false)));
         assert!(!SkipMode::NonLooping.skips(Some(true)));
         // Nothing said yet: not touched.
@@ -527,6 +572,42 @@ mod tests {
         assert!(is_bink_dll("BINK2W64.DLL"));
         assert!(!is_bink_dll("xmem.dll"));
         assert!(!is_bink_dll("bink.lib"));
+    }
+
+    #[test]
+    fn first_mode_skips_only_the_first_non_looping_movie() {
+        let s = Skipper::new(SkipMode::FirstNonLooping, fake_api());
+        CALLS.with(|c| c.borrow_mut().clear());
+        FRAME.with(|f| f.set(1));
+        STUCK.with(|c| c.set(false));
+        // A looping menu/background movie must not consume the one-shot skip.
+        // The first non-looping Bink movie is skipped; the next one is untouched.
+        unsafe {
+            s.set_will_loop(MOVIE, 1);
+            assert_eq!(s.wait(MOVIE), 1);
+            s.next_frame(MOVIE);
+            s.set_will_loop(SECOND_MOVIE, 0);
+            assert_eq!(s.wait(SECOND_MOVIE), 0);
+            s.next_frame(SECOND_MOVIE);
+            assert_eq!(s.wait(SECOND_MOVIE), 0);
+            s.next_frame(SECOND_MOVIE);
+            s.set_will_loop(MOVIE, 0);
+            assert_eq!(s.wait(MOVIE), 1);
+            s.next_frame(MOVIE);
+        }
+        assert_eq!(
+            calls(),
+            [
+                "loop 1000 1",
+                "wait 1000",
+                "next 1000",
+                "loop 2000 0",
+                "goto 2000 ffffffff 0",
+                "loop 1000 0",
+                "wait 1000",
+                "next 1000"
+            ]
+        );
     }
 
     #[test]
