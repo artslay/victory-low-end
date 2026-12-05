@@ -112,7 +112,7 @@ mod tests {
             for file in build.required_files {
                 assert!(
                     !file.path.starts_with('/')
-                        && !file.path.contains('\\\\')
+                        && !file.path.contains('\\')
                         && !file.path.contains(".."),
                     "{}",
                     file.path
