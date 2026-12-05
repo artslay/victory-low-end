@@ -998,7 +998,7 @@ mod app {
     fn browse_fsr(state: &AppState) {
         let mut buffer = vec![0u16; 32_768];
         let filter: Vec<u16> =
-            "AMD FidelityFX loader (amd_fidelityfx_loader_dx12.dll)\\0amd_fidelityfx_loader_dx12.dll\\0Все файлы (*.*)\\0*.*\\0\\0"
+            "AMD FidelityFX loader (amd_fidelityfx_loader_dx12.dll)\0amd_fidelityfx_loader_dx12.dll\0Все файлы (*.*)\0*.*\0\0"
                 .encode_utf16()
                 .collect();
         let title = wide("Выберите amd_fidelityfx_loader_dx12.dll из каталога AMD FSR SDK");
@@ -1016,7 +1016,7 @@ mod app {
             let selected = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
             if !selected
                 .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("amd_fidelityfx_loader_dx12.dll"))
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("amd_fidelityfx_loader_dx12.dll"))
             {
                 error_box(
                     state.hwnd,
