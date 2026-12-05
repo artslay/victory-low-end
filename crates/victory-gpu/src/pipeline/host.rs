@@ -843,6 +843,7 @@ impl HostPipeline {
             let depth_bounds = resolve_depth_bounds(host, g);
             let rasterizer = sanitize_rasterizer(host, g);
             let blend = sanitize_blend(host, g);
+            diagnose_graphics_state(shaders, g, depth_bounds, &blend, true);
             let lib_state = format!(
                 "{} db={depth_bounds} cr={} fs={} blend={:?}",
                 g.describe(),
@@ -921,18 +922,21 @@ impl HostPipeline {
                 &[&code_bytes(&cs_code)],
                 "",
             );
-            let cs_pso = match super::library::pipeline(
-                &cs_name,
-                // SAFETY: description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &cs_desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&cs_desc) },
-            ) {
-                Ok(pso) => pso,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host emulated-mesh compute pipeline refused");
-                    host.log_messages();
-                    return None;
+            let cs_pso = {
+                let _profile = crate::timeline::span("pipeline: SM6.6 fallback compute PSO");
+                match super::library::pipeline(
+                    &cs_name,
+                    // SAFETY: description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &cs_desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&cs_desc) },
+                ) {
+                    Ok(pso) => pso,
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host emulated-mesh compute pipeline refused");
+                        host.log_messages();
+                        return None;
+                    }
                 }
             };
 
@@ -965,6 +969,9 @@ impl HostPipeline {
                 if victory_shader::emit::pascal_bary_on()
                     && !victory_shader::emit::barycentrics_supported()
                 {
+                    let _profile = crate::timeline::span(
+                        "pipeline: SM6.6 fallback pass-through VS synthesis",
+                    );
                     match victory_shader::emit::mesh_emu_vs_for_ps(ms.container(), &emu, &t.dxil) {
                         Ok(Some(vs)) => custom_vs_dxil = Some(vs),
                         Ok(None) => {}
@@ -1017,16 +1024,19 @@ impl HostPipeline {
                 &[&code_bytes(&vs_code), &code_bytes(&ps_code)],
                 &lib_state,
             );
-            let made_gfx = if depth_bounds {
-                graphics_depth_bounds_pipeline(&host.device, &root, &gfx_desc, g.depth1(), &gfx_name)
-            } else {
-                super::library::pipeline(
-                    &gfx_name,
-                    // SAFETY: description points at live data.
-                    |library, name| unsafe { library.LoadGraphicsPipeline(name, &gfx_desc) },
-                    // SAFETY: as above.
-                    || unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) },
-                )
+            let made_gfx = {
+                let _profile = crate::timeline::span("pipeline: SM6.6 fallback graphics PSO");
+                if depth_bounds {
+                    graphics_depth_bounds_pipeline(&host.device, &root, &gfx_desc, g.depth1(), &gfx_name)
+                } else {
+                    super::library::pipeline(
+                        &gfx_name,
+                        // SAFETY: description points at live data.
+                        |library, name| unsafe { library.LoadGraphicsPipeline(name, &gfx_desc) },
+                        // SAFETY: as above.
+                        || unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) },
+                    )
+                }
             };
             let pso = match made_gfx {
                 Ok(pso) => pso,
@@ -1209,6 +1219,7 @@ impl HostPipeline {
         let depth_bounds = resolve_depth_bounds(host, g);
         let rasterizer = sanitize_rasterizer(host, g);
         let blend = sanitize_blend(host, g);
+        diagnose_graphics_state(shaders, g, depth_bounds, &blend, false);
         let state = format!(
             "{} db={depth_bounds} cr={} fs={} blend={:?}",
             g.describe(),
