@@ -1191,7 +1191,7 @@ fn pipeline_meter_width(made: u64, total: u64, width: u32) -> u32 {
 fn paint_loading_banner(made: u64, total: u64) -> Canvas {
     const COLUMNS: u32 = 40;
     const TRACK_X: u32 = 9;
-    const TRACK_Y: u32 = 10;
+    const TRACK_Y: u32 = 26;
     const TRACK_H: u32 = 3;
     let mut c = Canvas::new(BANNER_W, BANNER_H, BANNER_BG);
     let title = "Compiling pipelines";
@@ -1228,7 +1228,7 @@ impl LoadingBannerState {
     }
 
     fn update(&mut self, total: u64, pending: u64) -> Option<BannerTransition> {
-        if !self.visible && total >= BANNER_SHOW_FROM {
+        if !self.visible && total >= BANNER_SHOW_FROM && pending > 0 {
             self.visible = true;
             return Some(BannerTransition::Shown);
         }
@@ -1572,6 +1572,7 @@ mod tests {
         let x0_720p = 1280u32.saturating_sub(BANNER_W) / 2;
         assert!(x0_720p > PANEL_POS + BASE_W, "banner x0={x0_720p} overlaps top-left HUD");
         assert_eq!(canvas.rgba[0], BANNER_BG);
+        assert_eq!(TRACK_Y, 26, "the meter follows LARP's 34-source-pixel first row");
         assert_eq!(
             canvas.rgba[(TRACK_Y * BANNER_W + TRACK_X) as usize],
             BANNER_FILL,
@@ -1593,6 +1594,8 @@ mod tests {
     fn loading_banner_uses_larps_batch_show_and_hide_threshold() {
         let mut s = LoadingBannerState::new(Instant::now());
         assert_eq!(s.update(9, 9), None);
+        assert!(!s.visible);
+        assert_eq!(s.update(10, 0), None, "a completed burst is not shown for one frame");
         assert!(!s.visible);
 
         assert_eq!(s.update(10, 10), Some(BannerTransition::Shown));
