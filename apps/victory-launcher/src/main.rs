@@ -773,7 +773,6 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
-                append_log(state, "Title breakpoint workaround: enabled only for the known +0x3e42541 INT3 with a valid continuation byte.");
                 append_log(state, if console == "series-s" {
                     "Апскейлер: запрошен native title path (VICTORY_UPSCALER=6); результат патча см. в stderr."
                 } else {
