@@ -249,6 +249,40 @@ fn own_scale_hooks_match(actual_min: &[u8], actual_max: &[u8], scale: f32) -> bo
     actual_min == expected_min.as_slice() && actual_max == OWN_SCALE_MAX.1
 }
 
+/// The early hooks run while the image is mapped, before the legacy
+/// resolution pass. Accept only the exact minimum-scale instruction with
+/// the requested immediate and the exact maximum-scale instruction written
+/// by `resolution_levers`.
+///
+/// # Safety
+/// The mapped image has `size` readable bytes at `base` and remains mapped.
+unsafe fn own_scale_already_applied(base: usize, size: usize, scale: f32) -> bool {
+    let Some(min_end) = OWN_SCALE.at.checked_add(OWN_SCALE.bytes.len()) else {
+        return false;
+    };
+    let Some(max_end) = OWN_SCALE_MAX.0.checked_add(OWN_SCALE_MAX.1.len()) else {
+        return false;
+    };
+    if min_end > size || max_end > size {
+        return false;
+    }
+    let Some(min_at) = base.checked_add(OWN_SCALE.at) else {
+        return false;
+    };
+    let Some(max_at) = base.checked_add(OWN_SCALE_MAX.0) else {
+        return false;
+    };
+    // SAFETY: both ranges were checked against the mapped image size.
+    let actual_min = unsafe {
+        std::slice::from_raw_parts(min_at as *const u8, OWN_SCALE.bytes.len())
+    };
+    // SAFETY: both ranges were checked against the mapped image size.
+    let actual_max = unsafe {
+        std::slice::from_raw_parts(max_at as *const u8, OWN_SCALE_MAX.1.len())
+    };
+    own_scale_hooks_match(actual_min, actual_max, scale)
+}
+
 /// What goes at [`FFX_SCALE`] for `scale`: both loads read `scale`, written
 /// into the padding at +0x64.
 pub fn ffx_scale_code(scale: f32) -> Vec<u8> {
