@@ -532,51 +532,8 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
-// Kernel reads into title memory. The GPU side leaves blocks of title GPU
-// buffers read-only to see the title's next write, and the kernel's writes
-// fail there instead of faulting into its handler; the title's
-// synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
-// destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first, and not guarded again before the call is done.
-
-/// Whether a file call's error says the kernel could not read or write the
-/// memory it was given.
-fn no_access(error: u32) -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_INVALID_USER_BUFFER, ERROR_NOACCESS};
-    matches!(error, ERROR_NOACCESS | ERROR_INVALID_USER_BUFFER)
-}
-
-/// The kernel writes an asynchronous call's OVERLAPPED structure when done.
-fn before_overlapped(overlapped: *mut c_void) {
-    if !overlapped.is_null() {
-        super::xmem::before_kernel_write(overlapped as usize, 32);
-    }
-}
-
-/// Record the first title caller for reads rejected by the kernel's memory check.
-fn refused(what: &'static str, buffer: usize, len: usize, error: u32) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-    static FAILED: AtomicU64 = AtomicU64::new(0);
-    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n > 256 && !n.is_power_of_two() {
-        return;
-    }
-    let mut frames = [std::ptr::null_mut::<c_void>(); 24];
-    // SAFETY: room for as many frames as requested.
-    let got = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
-    let image = crate::runtime::main_image().unwrap_or(usize::MAX);
-    let caller = frames[..got as usize].iter().map(|&at| at as usize).find(|&at| at >= image && at - image < 1 << 30);
-    tracing::warn!(
-        n,
-        buffer = format_args!("{buffer:#x}"),
-        len,
-        error,
-        streamed = super::xmem::streamed(buffer, len),
-        by = caller.map(|at| format!("title+{:#x}", at - image)),
-        "{what}: the kernel could not use the title's memory"
-    );
-}
+// Kernel reads into title memory. The GPU watch must stay active for the
+// duration of the synchronous call so the refresh does not race the kernel.
 
 pub extern "system" fn ReadFile(
     file: *mut c_void,
@@ -585,98 +542,45 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    super::xmem::before_kernel_write(buffer as usize, len as usize);
-    before_overlapped(overlapped);
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
-    let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
-    let mut done = host_read(file, buffer, len, read, overlapped);
-    // The call's error is the title's to ask for.
-    // SAFETY: plain calls.
-    let mut error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-    // A synchronous kernel read cannot fault into the title's streamed-page
-    // handler. Retry through ordinary host memory, then copy into the title
-    // buffer in user mode, where the title's page handler can run.
-    if done == 0 && no_access(error) && overlapped.is_null() && super::xmem::streamed(buffer as usize, len as usize) {
-        refused("ReadFile", buffer as usize, len as usize, error);
-        let mut beside = vec![0u8; len as usize];
-        let mut n = 0u32;
-        done = host_read(file, beside.as_mut_ptr(), len, &mut n, overlapped);
-        // SAFETY: the title buffer holds len bytes; at most n bytes are copied.
-        unsafe {
-            error = windows_sys::Win32::Foundation::GetLastError();
-            if done != 0 {
-                std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer, n.min(len) as usize);
-                if !read.is_null() {
-                    read.write(n);
-                }
-            }
-        }
-    }
-    // A read that goes on after the call completes into the locked pages.
+    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+        file, buffer, len, read, overlapped,
+    );
+    // Preserve the host error for the title's GetLastError call.
+    // SAFETY: plain calls on the current thread.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
+        ONCE.call_once(|| tracing::info!(len, "ReadFile: asynchronous read continues after return"));
     }
-    if done == 0 && no_access(error) {
+    if done == 0
+        && matches!(
+            error,
+            windows_sys::Win32::Foundation::ERROR_NOACCESS
+                | windows_sys::Win32::Foundation::ERROR_INVALID_USER_BUFFER
+        )
+    {
         static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
-            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, error, "ReadFile: the title's buffer could not be written");
+            tracing::warn!(
+                n,
+                buffer = format_args!("{buffer:p}"),
+                len,
+                error,
+                "ReadFile: the host kernel could not write the title's buffer"
+            );
         }
     }
     drop(writing);
-    // SAFETY: as above.
+    // SAFETY: restore the error produced by the host call.
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done
 }
 
-fn no_access(error: u32) -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_INVALID_USER_BUFFER, ERROR_NOACCESS};
-    matches!(error, ERROR_NOACCESS | ERROR_INVALID_USER_BUFFER)
-}
-
-fn before_overlapped(overlapped: *mut c_void) {
-    if !overlapped.is_null() {
-        super::xmem::before_kernel_write(overlapped as usize, 32);
-    }
-}
-
-fn refused(what: &'static str, buffer: usize, len: usize, error: u32) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-    static FAILED: AtomicU64 = AtomicU64::new(0);
-    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n > 256 && !n.is_power_of_two() {
-        return;
-    }
-    let mut frames = [std::ptr::null_mut::<c_void>(); 24];
-    // SAFETY: room for as many frames as requested.
-    let got = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
-    let image = crate::runtime::main_image().unwrap_or(usize::MAX);
-    let caller = frames[..got as usize].iter().map(|&at| at as usize).find(|&at| at >= image && at - image < 1 << 30);
-    tracing::warn!(
-        n,
-        buffer = format_args!("{buffer:#x}"),
-        len,
-        error,
-        streamed = super::xmem::streamed(buffer, len),
-        by = caller.map(|at| format!("title+{:#x}", at - image)),
-        "{what}: the kernel could not use the title's memory"
-    );
-}
-
-/// The host CRT reads large requests straight into the caller's buffer
-/// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
-/// The host CRT reads directly into the caller's buffer through the kernel.
-/// Keep streamed title pages writable by the title's memory handler.
+/// Keep the GPU watch active while the host CRT reads into title memory.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let len = size.saturating_mul(count);
-    super::xmem::before_kernel_write(buffer as usize, len);
     let _writing = victory_gpu::kernel_writing(buffer as usize, len);
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
@@ -829,8 +733,6 @@ pub(crate) fn module() -> HleModule {
         ],
         exports: vec![
             hle_export!(ReadFile),
-            hle_export!(ReadFileEx),
-            hle_export!(WriteFile),
             hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),
