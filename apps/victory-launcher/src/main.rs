@@ -88,6 +88,9 @@ mod app {
     const ID_WATCHDOG: u16 = 13;
     const ID_PRECOMPILE: u16 = 14;
     const ID_PROGRESS: u16 = 15;
+    const ID_FRAMEGEN_LABEL: u16 = 16;
+    const ID_FRAMEGEN: u16 = 17;
+    const ID_SKIP_TITLE_LOGO: u16 = 18;
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -256,6 +259,8 @@ mod app {
         console_combo: Hwnd,
         output_combo: Hwnd,
         watchdog_check: Hwnd,
+        framegen_combo: Hwnd,
+        skip_title_logo_check: Hwnd,
         launch_button: Hwnd,
         precompile_button: Hwnd,
         status: Hwnd,
@@ -427,6 +432,7 @@ mod app {
         for id in [
             ID_TITLE, ID_GAME_LABEL, ID_GAME, ID_BROWSE, ID_CONSOLE_LABEL,
             ID_CONSOLE, ID_OUTPUT_LABEL, ID_OUTPUT, ID_WATCHDOG, ID_PRECOMPILE,
+            ID_FRAMEGEN_LABEL, ID_FRAMEGEN, ID_SKIP_TITLE_LOGO,
             ID_LAUNCH, ID_STATUS, ID_LOG_LABEL, ID_LOG,
         ] {
             let hwnd = unsafe { GetDlgItem(state.hwnd, i32::from(id)) };
@@ -452,6 +458,14 @@ mod app {
         unsafe { SendMessageW(state.output_combo, CB_SETCURSEL, 2, 0); }
         state.watchdog_check = control(state, ID_WATCHDOG, "BUTTON", "RAM watchdog (защита от нехватки памяти)", BS_AUTOCHECKBOX, 0);
         unsafe { SendMessageW(state.watchdog_check, BM_SETCHECK, BST_CHECKED as usize, 0); }
+        control(state, ID_FRAMEGEN_LABEL, "STATIC", "Генерация кадров:", 0, 0);
+        state.framegen_combo = control(state, ID_FRAMEGEN, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 0);
+        add_combo(state.framegen_combo, "Выключена");
+        add_combo(state.framegen_combo, "Same-card 2x (RX 5700 XT)");
+        add_combo(state.framegen_combo, "Same-card 3x (RX 5700 XT)");
+        unsafe { SendMessageW(state.framegen_combo, CB_SETCURSEL, 0, 0); }
+        state.skip_title_logo_check = control(state, ID_SKIP_TITLE_LOGO, "BUTTON", "Не показывать логотип игры в иконке окна", BS_AUTOCHECKBOX, 0);
+        unsafe { SendMessageW(state.skip_title_logo_check, BM_SETCHECK, BST_UNCHECKED as usize, 0); }
         state.precompile_button = control(state, ID_PRECOMPILE, "BUTTON", "Компиляция шейдеров", 0, 0);
         state.launch_button = control(state, ID_LAUNCH, "BUTTON", "Запустить игру", 0, 0);
         state.status = control(state, ID_STATUS, "STATIC", "Готово к запуску", 0, 0);
@@ -504,12 +518,15 @@ mod app {
         move_control(state, ID_OUTPUT_LABEL, margin + 285, 128, 82, 22);
         move_control(state, ID_OUTPUT, margin + 370, 124, 150, 160);
         move_control(state, ID_WATCHDOG, margin, 168, 310, 24);
-        move_control(state, ID_PRECOMPILE, margin + 320, 162, 190, 36);
-        move_control(state, ID_LAUNCH, width - margin - 180, 162, 180, 36);
-        move_control(state, ID_STATUS, margin, 207, width - margin * 2, 24);
-        move_control(state, ID_PROGRESS, margin, 234, width - margin * 2, 12);
-        move_control(state, ID_LOG_LABEL, margin, 253, width - margin * 2, 20);
-        move_control(state, ID_LOG, margin, 276, width - margin * 2, (height - 293).max(64));
+        move_control(state, ID_FRAMEGEN_LABEL, margin, 199, 125, 22);
+        move_control(state, ID_FRAMEGEN, margin + 130, 195, 220, 160);
+        move_control(state, ID_SKIP_TITLE_LOGO, margin + 365, 199, 350, 24);
+        move_control(state, ID_PRECOMPILE, margin, 232, 190, 36);
+        move_control(state, ID_LAUNCH, width - margin - 180, 232, 180, 36);
+        move_control(state, ID_STATUS, margin, 275, width - margin * 2, 24);
+        move_control(state, ID_PROGRESS, margin, 302, width - margin * 2, 12);
+        move_control(state, ID_LOG_LABEL, margin, 321, width - margin * 2, 20);
+        move_control(state, ID_LOG, margin, 344, width - margin * 2, (height - 361).max(64));
     }
 
     fn find_root(start: &Path) -> PathBuf {
@@ -739,6 +756,7 @@ mod app {
             }
         }
         let display_mode = combo_text(state.output_combo);
+        let framegen_mode = combo_index(state.framegen_combo);
         if !["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
             error_box(state.hwnd, "Не удалось прочитать выбранное разрешение. Выберите значение в списке и повторите запуск.");
             return;
@@ -760,6 +778,21 @@ mod app {
         if console == "series-s" {
             command.env("VICTORY_UPSCALER", "6");
         }
+        // Interpolated frames are opt-in. The native render path stays unchanged.
+        match framegen_mode {
+            1 => {
+                command.env("VICTORY_IGPU_FG", "2")
+                    .env("VICTORY_IGPU_FG_DEVICE", "same");
+            }
+            2 => {
+                command.env("VICTORY_IGPU_FG", "3")
+                    .env("VICTORY_IGPU_FG_DEVICE", "same");
+            }
+            _ => {}
+        }
+        if unsafe { SendMessageW(state.skip_title_logo_check, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize {
+            command.env("VICTORY_SKIP_TITLE_LOGO", "1");
+        }
 
         match command.spawn() {
             Ok(child) => {
@@ -773,6 +806,16 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
+                append_log(state, match framegen_mode {
+                    1 => "Frame Generation: same-card 2x (интерполяция; native FPS не увеличивается).",
+                    2 => "Frame Generation: same-card 3x (интерполяция; native FPS не увеличивается).",
+                    _ => "Frame Generation: выключена.",
+                });
+                append_log(state, if unsafe { SendMessageW(state.skip_title_logo_check, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize {
+                    "Логотип окна: отключён."
+                } else {
+                    "Логотип окна: настройки игры."
+                });
                 append_log(state, if console == "series-s" {
                     "Апскейлер: запрошен native title path (VICTORY_UPSCALER=6); результат патча см. в stderr."
                 } else {
@@ -922,7 +965,8 @@ mod app {
         let state = AppState {
             hwnd: std::ptr::null_mut(), instance, game_edit: std::ptr::null_mut(),
             console_combo: std::ptr::null_mut(), output_combo: std::ptr::null_mut(),
-            watchdog_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
+            watchdog_check: std::ptr::null_mut(), framegen_combo: std::ptr::null_mut(),
+            skip_title_logo_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
             root, child: None, shader_child: None,
