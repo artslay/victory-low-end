@@ -43,6 +43,7 @@ mod app {
     const BM_GETCHECK: u32 = 0x00F0;
     const BM_SETCHECK: u32 = 0x00F1;
     const BST_CHECKED: isize = 1;
+    const BST_UNCHECKED: isize = 0;
     const WM_CREATE: u32 = 0x0001;
     const WM_DESTROY: u32 = 0x0002;
     const WM_SIZE: u32 = 0x0005;
