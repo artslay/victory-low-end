@@ -754,9 +754,7 @@ mod app {
             .env("VICTORY_DISPLAY_MODE", &display_mode)
             .env("VICTORY_OUTPUT", &display_mode)
             .env("VICTORY_WINDOW_MAX", &display_mode)
-            // The one known title INT3 at +0x3e42541 is continued only if the
-            // following byte is executable code (not INT3 padding).
-            .env("VICTORY_SKIP_TITLE_ASSERTS", "1");
+            .env("VICTORY_WINDOW_MAX", &display_mode);
         // Series S defaults to the title's FidelityFX (upscaler kind 7),
         // whose console-native passes are not supported by this host path.
         // Kind 6 keeps the title's own upscaler and avoids entering FSR4.
