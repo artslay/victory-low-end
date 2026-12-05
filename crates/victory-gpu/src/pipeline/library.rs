@@ -480,7 +480,10 @@ fn library() -> Option<&'static Library> {
 /// Whether an in-memory pipeline is safe to release and reload later. This
 /// also works without a disk folder: the live delta library is sufficient.
 pub(crate) fn can_reload() -> bool {
-    library().is_some() && STORE_FAILED.load(Ordering::Relaxed) == 0
+    // A mapped library whose file handle is closed can become unreadable
+    // after a save replaces the file. Do not release PSOs that may need it.
+    let mapping_is_safe = !mapped() || holds();
+    mapping_is_safe && library().is_some() && STORE_FAILED.load(Ordering::Relaxed) == 0
 }
 
 /// Opens the two-tier `(base, delta)` pipeline libraries (`ReVIctory 5ccd6e46`).
