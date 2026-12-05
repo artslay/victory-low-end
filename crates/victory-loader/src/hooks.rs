@@ -109,34 +109,39 @@ const OWN_SCALE_MIN_DEFAULTS: [[u8; 4]; 2] = [
 
 /// Changes only the immediate of the title's own upscaler after validating
 /// the complete instruction and one of the two known original constants.
+fn known_own_scale_min(instruction: &[u8]) -> Option<f32> {
+    if instruction.len() != 10 || instruction[..6] != OWN_SCALE_MIN_PREFIX[..] {
+        return None;
+    }
+    let current: [u8; 4] = instruction[6..10].try_into().ok()?;
+    match current {
+        [0xAB, 0xAA, 0x2A, 0x3F] => Some(2.0 / 3.0),
+        [0x00, 0x00, 0x80, 0x3F] => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Changes only the immediate of the title's own upscaler after validating
+/// the complete instruction and one of the two known original constants.
 unsafe fn apply_own_scale_min(base: usize, scale: f32) -> bool {
     let at = (base + OWN_SCALE_MIN_RVA) as *mut u8;
     // SAFETY: this hook is called only for the exact executable hash above,
     // while the image is mapped and before title code runs.
     let instruction = unsafe { std::slice::from_raw_parts(at, 10) };
-    if instruction[..6] != OWN_SCALE_MIN_PREFIX {
+    let Some(current_scale) = known_own_scale_min(instruction) else {
         tracing::warn!(
             site = format_args!("{:#x}", OWN_SCALE_MIN_RVA),
-            "own upscaler scale hook skipped: instruction opcode differs"
+            "own upscaler scale hook skipped: instruction signature or original scale differs"
         );
         return false;
-    }
-    let current: [u8; 4] = instruction[6..10].try_into().unwrap();
+    };
     let requested = scale.to_le_bytes();
-    if current == requested {
+    if instruction[6..10] == requested {
         tracing::info!(
             scale,
             "own upscaler minimum already has the requested scale"
         );
         return true;
-    }
-    if !OWN_SCALE_MIN_DEFAULTS.contains(&current) {
-        tracing::warn!(
-            current = f32::from_le_bytes(current),
-            scale,
-            "own upscaler scale hook skipped: unknown original immediate"
-        );
-        return false;
     }
 
     let immediate = unsafe { at.add(6) };
@@ -156,7 +161,7 @@ unsafe fn apply_own_scale_min(base: usize, scale: f32) -> bool {
         FlushInstructionCache(GetCurrentProcess(), immediate as _, requested.len());
     }
     tracing::info!(
-        previous = f32::from_le_bytes(current),
+        previous = current_scale,
         scale,
         "own upscaler minimum patched"
     );
@@ -309,12 +314,11 @@ mod tests {
         series_s.extend_from_slice(&OWN_SCALE_MIN_DEFAULTS[1]);
         let mut unknown = OWN_SCALE_MIN_PREFIX.to_vec();
         unknown.extend_from_slice(&0.75f32.to_le_bytes());
-        assert_eq!(&series_x[..6], &OWN_SCALE_MIN_PREFIX);
-        assert!(OWN_SCALE_MIN_DEFAULTS.contains(&series_x[6..10].try_into().unwrap()));
-        assert!(OWN_SCALE_MIN_DEFAULTS.contains(&series_s[6..10].try_into().unwrap()));
-        assert!(!OWN_SCALE_MIN_DEFAULTS.contains(&unknown[6..10].try_into().unwrap()));
+        assert_eq!(known_own_scale_min(&series_x), Some(2.0 / 3.0));
+        assert_eq!(known_own_scale_min(&series_s), Some(1.0));
+        assert_eq!(known_own_scale_min(&unknown), None);
         series_s[0] ^= 0x01;
-        assert_ne!(&series_s[..6], &OWN_SCALE_MIN_PREFIX);
+        assert_eq!(known_own_scale_min(&series_s), None);
     }
 
     #[test]
