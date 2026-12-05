@@ -1278,14 +1278,10 @@ fn create() -> windows::core::Result<Host> {
         if let Some(adapter) = adapter.as_ref() {
             let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            // SAFETY: DXGI fills the two memory-budget structures.
-            let local_result = unsafe {
-                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
-            };
-            // SAFETY: DXGI fills the shared-memory budget structure.
-            let shared_result = unsafe {
-                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-            };
+            let local_result =
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local);
+            let shared_result =
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared);
             match (local_result, shared_result) {
                 (Ok(()), Ok(())) => tracing::info!(
                     local_budget_mb = local.Budget >> 20,
