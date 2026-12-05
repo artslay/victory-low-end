@@ -534,6 +534,31 @@ fn sanitize_blend(host: &crate::host::Host, g: &GraphicsState) -> D3D12_BLEND_DE
         ONCE.call_once(|| {
             tracing::warn!("cleared BlendEnable on non-blendable render target format");
         });
+        if render_state_diag_on() {
+            static REPORTED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let independent = g.blend.IndependentBlendEnable.as_bool();
+            for i in 0..count {
+                let slot = if independent { i } else { 0 };
+                let requested = &g.blend.RenderTarget[slot];
+                if requested.BlendEnable.as_bool() && !blendable[i] {
+                    let n = REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 32 {
+                        tracing::warn!(
+                            target_slot = i,
+                            format = g.targets.RTFormats[i].0,
+                            src_blend = requested.SrcBlend.0,
+                            dst_blend = requested.DestBlend.0,
+                            blend_op = requested.BlendOp.0,
+                            src_blend_alpha = requested.SrcBlendAlpha.0,
+                            dst_blend_alpha = requested.DestBlendAlpha.0,
+                            blend_op_alpha = requested.BlendOpAlpha.0,
+                            "render-state diagnostic: host sanitizer disabled blending for this target"
+                        );
+                    }
+                }
+            }
+        }
     }
     b
 }
