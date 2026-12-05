@@ -597,7 +597,7 @@ mod app {
 
     fn update_render_scale_availability(state: &AppState) {
         // The native render-scale patch is documented and tested only for Series X.
-        // Series S is the 8 GB profile and must keep the fixed title scale.
+        // Series S is the 8 GB profile; keep its native 2/3 default until this path is separately supported.
         let enabled = combo_index(state.console_combo) == 1;
         if !enabled {
             unsafe { SendMessageW(state.render_scale_combo, CB_SETCURSEL, 0, 0); }
@@ -786,7 +786,7 @@ mod app {
         let render_scale_mode = combo_index(state.render_scale_combo);
         let framegen_mode = combo_index(state.framegen_combo);
         if console == "series-s" && render_scale_mode != 0 {
-            error_box(state.hwnd, "Для профиля Series S (8 GB) масштаб рендера фиксирован на 67%. Настройка VICTORY_RENDER_SCALE поддерживается только профилем Series X.");
+            error_box(state.hwnd, "Для профиля Series S (8 GB) оставлен штатный масштаб 67%. VICTORY_RENDER_SCALE в текущей реализации предназначен и проверен только для Series X.");
             return;
         }
         if !["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
@@ -855,7 +855,7 @@ mod app {
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
                 append_log(state, if console == "series-s" {
-                    "Масштаб рендера: 67% (штатный предел профиля Series S, 8 GB)."
+                    "Масштаб рендера: 67% (штатный режим Series S; VICTORY_RENDER_SCALE не передаётся)."
                 } else {
                     match render_scale_mode {
                         0 => "Масштаб рендера: 67% (встроенный режим).",
