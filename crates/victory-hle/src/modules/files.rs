@@ -677,7 +677,9 @@ fn refused(what: &'static str, buffer: usize, len: usize, error: u32) {
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
+    let len = size.saturating_mul(count);
+    super::xmem::before_kernel_write(buffer as usize, len);
+    let _writing = victory_gpu::kernel_writing(buffer as usize, len);
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
     )
@@ -829,6 +831,8 @@ pub(crate) fn module() -> HleModule {
         ],
         exports: vec![
             hle_export!(ReadFile),
+            hle_export!(ReadFileEx),
+            hle_export!(WriteFile),
             hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),
