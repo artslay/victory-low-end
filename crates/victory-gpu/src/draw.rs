@@ -6182,6 +6182,9 @@ impl State {
             None => None,
         };
         let is_emu_mesh = kind == MESH && p.mesh_emu.is_some();
+        let _mesh_emu_profile = is_emu_mesh.then(|| {
+            crate::timeline::span("draw: SM6.6 fallback mesh setup and command recording")
+        });
         let _pp = crate::prep_parts::Scope::rec(if is_emu_mesh {
             crate::prep_parts::Part::RecMeshFallback
         } else {
@@ -6393,6 +6396,9 @@ impl State {
                         l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
                         self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
                         self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
+                        let _profile = crate::timeline::span(
+                            "draw: SM6.6 packed fallback dispatch recording",
+                        );
                         l.ExecuteIndirect(&p_disp_sig, 1, &bounded, at, None, 0);
                     }
                 }
@@ -7008,14 +7014,19 @@ impl State {
                 l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
                 self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
                 self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
-                l.ExecuteIndirect(
-                    &dispatch_sig,
-                    max,
-                    &bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                );
+                {
+                    let _profile = crate::timeline::span(
+                        "draw: SM6.6 fallback compute dispatch recording",
+                    );
+                    l.ExecuteIndirect(
+                        &dispatch_sig,
+                        max,
+                        &bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    );
+                }
             }
             // SAFETY: UAV barrier waits for compute atomic increments before clamping InstanceCount.
             unsafe { l.ResourceBarrier(&[uav_barrier()]) };
@@ -7098,6 +7109,9 @@ impl State {
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                 }
             }
+            let _profile = crate::timeline::span(
+                "draw: SM6.6 fallback graphics draw recording",
+            );
             let q = crate::draw_map::query_begin(l);
             // SAFETY: open list, pass-through VS SRV + indirect draw args + TRIANGLELIST topology set.
             unsafe { l.ExecuteIndirect(&draw_sig, 1, &bufs.meta_buf, 0, None, 0) };
