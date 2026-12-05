@@ -97,6 +97,72 @@ const FSR_SCALES: [(f32, usize); 4] = [
     (0.75, 0x6159b04),
 ];
 
+/// The Series S 930.048.020 image has the same instruction but starts at
+/// 1.0 instead of the Series X 2/3 immediate. Both variants are accepted
+/// only after the full MOV [rcx+90h], imm32 opcode has matched.
+const OWN_SCALE_MIN_RVA: usize = 0x28f1e78;
+const OWN_SCALE_MIN_PREFIX: [u8; 6] = [0xC7, 0x81, 0x90, 0x00, 0x00, 0x00];
+const OWN_SCALE_MIN_DEFAULTS: [[u8; 4]; 2] = [
+    [0xAB, 0xAA, 0x2A, 0x3F], // 2/3, Series X
+    [0x00, 0x00, 0x80, 0x3F], // 1.0, Series S build 930.048.020
+];
+
+/// Changes only the immediate of the title's own upscaler after validating
+/// the complete instruction and one of the two known original constants.
+unsafe fn apply_own_scale_min(base: usize, scale: f32) -> bool {
+    let at = (base + OWN_SCALE_MIN_RVA) as *mut u8;
+    // SAFETY: this hook is called only for the exact executable hash above,
+    // while the image is mapped and before title code runs.
+    let instruction = unsafe { std::slice::from_raw_parts(at, 10) };
+    if instruction[..6] != OWN_SCALE_MIN_PREFIX {
+        tracing::warn!(
+            site = format_args!("{:#x}", OWN_SCALE_MIN_RVA),
+            "own upscaler scale hook skipped: instruction opcode differs"
+        );
+        return false;
+    }
+    let current: [u8; 4] = instruction[6..10].try_into().unwrap();
+    let requested = scale.to_le_bytes();
+    if current == requested {
+        tracing::info!(
+            scale,
+            "own upscaler minimum already has the requested scale"
+        );
+        return true;
+    }
+    if !OWN_SCALE_MIN_DEFAULTS.contains(&current) {
+        tracing::warn!(
+            current = f32::from_le_bytes(current),
+            scale,
+            "own upscaler scale hook skipped: unknown original immediate"
+        );
+        return false;
+    }
+
+    let immediate = unsafe { at.add(6) };
+    let mut old = 0;
+    // SAFETY: only the four-byte immediate is made writable.
+    if unsafe { VirtualProtect(immediate as _, requested.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "own upscaler scale hook could not change page protection"
+        );
+        return false;
+    }
+    // SAFETY: the four-byte immediate was just validated and made writable.
+    unsafe {
+        std::ptr::copy_nonoverlapping(requested.as_ptr(), immediate, requested.len());
+        VirtualProtect(immediate as _, requested.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), immediate as _, requested.len());
+    }
+    tracing::info!(
+        previous = f32::from_le_bytes(current),
+        scale,
+        "own upscaler minimum patched"
+    );
+    true
+}
+
 /// The render-scale patches for `scale`, with the image at `base`:
 /// - the own upscaler's minimum scale (an immediate, 2/3 by default) set to
 ///   `scale` and its maximum made equal to the minimum (`vmaxss` → `vmovss`),
@@ -183,14 +249,21 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
             Some(scale) => {
                 // With the own upscaler forced, FSR is left as it is.
                 for p in render_scale_patches(base, scale, !own) {
-                    let p = Patch {
+                    if p.what == "render scale: own upscaler minimum" {
+                        // This site has two known original immediates (Series X
+                        // 2/3 and Series S 1.0); validate the full instruction.
+                        // SAFETY: forwarded from this function's contract.
+                        applied += usize::from(unsafe { apply_own_scale_min(base, scale) });
+                        continue;
+                    }
+                    let patch = Patch {
                         what: p.what,
                         rva: p.rva,
                         expect: &p.expect,
                         new: &p.new,
                     };
                     // SAFETY: forwarded from this function's contract.
-                    applied += usize::from(unsafe { apply(base, &p) });
+                    applied += usize::from(unsafe { apply(base, &patch) });
                 }
             }
             None => tracing::warn!(text, "{RENDER_SCALE_ENV} wants a number in 0.2..=1.0"),
@@ -227,6 +300,22 @@ unsafe fn apply(base: usize, p: &Patch<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_scale_min_accepts_only_the_two_known_instruction_variants() {
+        let mut series_x = OWN_SCALE_MIN_PREFIX.to_vec();
+        series_x.extend_from_slice(&OWN_SCALE_MIN_DEFAULTS[0]);
+        let mut series_s = OWN_SCALE_MIN_PREFIX.to_vec();
+        series_s.extend_from_slice(&OWN_SCALE_MIN_DEFAULTS[1]);
+        let mut unknown = OWN_SCALE_MIN_PREFIX.to_vec();
+        unknown.extend_from_slice(&0.75f32.to_le_bytes());
+        assert_eq!(&series_x[..6], &OWN_SCALE_MIN_PREFIX);
+        assert!(OWN_SCALE_MIN_DEFAULTS.contains(&series_x[6..10].try_into().unwrap()));
+        assert!(OWN_SCALE_MIN_DEFAULTS.contains(&series_s[6..10].try_into().unwrap()));
+        assert!(!OWN_SCALE_MIN_DEFAULTS.contains(&unknown[6..10].try_into().unwrap()));
+        series_s[0] ^= 0x01;
+        assert_ne!(&series_s[..6], &OWN_SCALE_MIN_PREFIX);
+    }
 
     #[test]
     fn scales_outside_the_floor_are_refused() {
