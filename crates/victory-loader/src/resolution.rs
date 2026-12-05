@@ -27,14 +27,15 @@
 //! - **Render scale.** The upscaler the title picks (+0x7e93f0: 6, its own,
 //!   except on Series S with a flag, 7, AMD FidelityFX) gives the render
 //!   size from the output size (+0x7e92f0 → the upscaler's +0x50 method):
-//!   its own (+0x7e9440) multiplies by a scale at +0x90 of it, set to 2/3 at
-//!   +0x28f1e78 (so 2560x1440 for 4K, 1280x720 for 1080p);
-//!   `VICTORY_RENDER_SCALE` replaces that constant (Series X; run res-4 at
-//!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
-//!   2/3 on Series S; `VICTORY_FFX_SCALE` points its two loads at a constant
-//!   in its padding (as pull request #53 did). That one is not safe: at 0.5
-//!   on Series S (run res-6) FidelityFX's jitter phase count came back 0 and
-//!   the title divided by it (+0x28f03e8) 49 s in.
+//!   its own (+0x7e9440) multiplies by a scale at +0x90 of it. The
+//!   Series X image starts with 2/3 at +0x28f1e78; Series S build 930.048.020
+//!   has the same instruction with 1.0. `VICTORY_RENDER_SCALE` replaces
+//!   that immediate after checking the full instruction and one of those two
+//!   known original values. FidelityFX's (+0x28ef680, Series S) multiplies by
+//!   1.0 on Series X, 2/3 on Series S; `VICTORY_FFX_SCALE` points its two
+//!   loads at a constant in its padding (as pull request #53 did). That one
+//!   is not safe: at 0.5 on Series S (run res-6) FidelityFX's jitter phase
+//!   count came back 0 and the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
