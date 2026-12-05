@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
@@ -560,6 +560,29 @@ fn order_oldest() -> bool {
     })
 }
 
+/// Whether a submit wakes only the workers needed for its new reads.
+fn wake_one() -> bool {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    *ONE.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_WAKE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("one"))
+    })
+}
+
+/// Workers currently asleep on the scheduler condition variable.
+static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Wake enough workers for the reads newly submitted to the scheduler.
+fn wake(scheduler: &Scheduler, reads: usize) {
+    if !wake_one() {
+        scheduler.work.notify_all();
+        return;
+    }
+    for _ in 0..reads.min(IDLE_WORKERS.load(Ordering::Relaxed)) {
+        scheduler.work.notify_one();
+    }
+}
+
 /// Estimated time cost of one request, used only to order reads inside a batch.
 fn cost(request: &Request) -> u64 {
     let options = request.options;
@@ -838,7 +861,9 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            IDLE_WORKERS.fetch_sub(1, Ordering::Relaxed);
             continue;
         };
         drop(lanes);
@@ -948,9 +973,9 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
-    fn submit(&mut self, id: u64, early: bool) {
+    fn submit(&mut self, id: u64, early: bool) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -962,13 +987,14 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
 
+        let before = lane.reads.len();
         let oldest = self.oldest;
         let mut batch = lane.reads.len();
         let costliest_first = |reads: &mut VecDeque<(u64, Read)>, from: usize| {
@@ -997,6 +1023,7 @@ impl Lanes {
         }
         costliest_first(&mut lane.reads, batch);
         lane.flush();
+        lane.reads.len().saturating_sub(before)
     }
 }
 
@@ -1411,8 +1438,8 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            lanes.submit(id, true);
-            scheduler.work.notify_all();
+            let reads = lanes.submit(id, true);
+            wake(scheduler, reads);
             continue;
         }
         lanes = scheduler
@@ -1425,8 +1452,8 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id, true);
-        scheduler.work.notify_all();
+        let reads = lanes.submit(id, true);
+        wake(scheduler, reads);
     }
 }
 
@@ -1443,8 +1470,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id, false);
-    scheduler.work.notify_all();
+    let reads = lanes.submit(id, false);
+    wake(scheduler, reads);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
