@@ -339,10 +339,6 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
-fn render_scale_requested_is_valid(value: &str) -> bool {
-    value.parse::<f32>().is_ok_and(|scale| (0.5..=1.0).contains(&scale))
-}
-
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -378,11 +374,16 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> bool {
         // windows.rs applies the newer resolution hooks while mapping the image.
         // If both own-upscaler instructions already have the exact requested
         // values, this legacy pass must accept them rather than report Differs.
-        if site.at == OWN_SCALE.at
-            && render_scale_requested_is_valid(&value)
-            // SAFETY: the caller guarantees the mapped image remains readable.
-            && unsafe { own_scale_already_applied(base, size, value.parse().unwrap_or(f32::NAN)) }
-        {
+        let already_applied_by_hooks = if site.at == OWN_SCALE.at {
+            match value.parse::<f32>() {
+                // SAFETY: the caller guarantees the mapped image remains readable.
+                Ok(scale) => unsafe { own_scale_already_applied(base, size, scale) },
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if already_applied_by_hooks {
             tracing::info!(
                 site = format_args!("{:#x}", site.at),
                 what = site.what,
