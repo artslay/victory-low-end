@@ -88,6 +88,19 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
+            if amd_glass_left_out(&self.shaders) {
+                tracing::info!(
+                    pipeline = %self.key,
+                    shader = AMD_GLASS_PREPASS,
+                    reason = "AMD amdxc64 breakable-glass alpha-prepass workaround (VICTORY_AMD_GLASS_PREPASS=1 keeps it)",
+                    "pipeline: left out"
+                );
+                let _ = self.made.set(None);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                return;
+            }
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
@@ -1234,4 +1247,23 @@ mod tests {
         // boot=0 disables live capping.
         assert_eq!(effective_wait_slot_and_budget(true, false, false, false, Some(200), 5, 0, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
     }
+}
+
+/// Breakable-glass alpha-prepass shader that can crash AMD's amdxc64 compiler.
+/// Skip only this pipeline on AMD, matching LARP's upstream workaround.
+/// Set VICTORY_AMD_GLASS_PREPASS=1 to keep the original pass.
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| {
+        std::env::var_os("VICTORY_AMD_GLASS_PREPASS")
+            .is_some_and(|value| value.to_string_lossy() == "1")
+    }) {
+        return false;
+    }
+
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|host| host.is_amd()));
+    is_amd && shaders.iter().any(|shader| shader.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
