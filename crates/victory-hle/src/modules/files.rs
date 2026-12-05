@@ -215,19 +215,22 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
         let lower = path_text.to_ascii_lowercase();
         lower.contains("\\ttdb\\") || lower.ends_with(".ttpf")
     };
-    if is_ttd {
+    let result = if is_ttd {
         tracing::info!(
             path = %path_text,
             host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
             "title TTD path requested"
         );
+        true
     } else {
         tracing::debug!(
             path = %path_text,
             host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
             "title path"
         );
-    }
+        false
+    };
+    let _ = result;
 }
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
