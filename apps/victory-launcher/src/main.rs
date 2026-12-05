@@ -820,7 +820,7 @@ mod app {
         let console_label = if console == "series-x" { "Series X" } else { "Series S (8 GB)" };
         let runtime = state.root.join("target").join(build).join("victory.exe");
         if !runtime.is_file() {
-            error_box(state.hwnd, &format!("Runtime не найден:\n{}\n\nСначала выполните scripts\\build-local.ps1 или scripts\\build-zip.ps1.", runtime.display()));
+            error_box(state.hwnd, &format!("Runtime не найден:\\n{}\\n\\nСначала выполните scripts\\\\build-local.ps1 или scripts\\\\build-zip.ps1.", runtime.display()));
             return;
         }
         let (cache, data, logs, config) = match prepare_user_dirs() { Ok(v) => v, Err(e) => { error_box(state.hwnd, &e); return; } };
@@ -830,6 +830,34 @@ mod app {
         let stderr_path = logs.join(format!("run_{stamp}.err.log"));
         let stdout = match File::create(&stdout_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stdout_path.display())); return; } };
         let stderr = match File::create(&stderr_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stderr_path.display())); return; } };
+
+        let display_mode = combo_text(state.output_combo);
+        let render_scale_mode = combo_index(state.render_scale_combo);
+        let framegen_mode = combo_index(state.framegen_combo);
+        if !["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
+            error_box(state.hwnd, "Не удалось прочитать выбранное разрешение. Выберите значение в списке и повторите запуск.");
+            return;
+        }
+        let render_scale = match render_scale_mode {
+            0 => "0.6666667", // Explicit 2/3; supported by both title upscalers.
+            1 => "0.75",
+            2 => "0.85",
+            3 => "1.0",
+            _ => {
+                error_box(state.hwnd, "Не удалось прочитать масштаб рендера. Выберите значение в списке и повторите запуск.");
+                return;
+            }
+        };
+        let ambient = ambient_enabled(state);
+        let use_fsr = fsr_enabled(state);
+        let fsr_dir = if use_fsr {
+            match selected_fsr_dir(state) {
+                Ok(dir) => Some(dir),
+                Err(e) => { error_box(state.hwnd, &e); return; }
+            }
+        } else {
+            None
+        };
 
         let mut command = Command::new(&runtime);
         command.arg("run").arg(&game).arg("--console").arg(console).arg("--execute")
@@ -841,23 +869,6 @@ mod app {
                 command.env_remove(key);
             }
         }
-        let display_mode = combo_text(state.output_combo);
-        let render_scale_mode = combo_index(state.render_scale_combo);
-        let framegen_mode = combo_index(state.framegen_combo);
-        if !["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
-            error_box(state.hwnd, "Не удалось прочитать выбранное разрешение. Выберите значение в списке и повторите запуск.");
-            return;
-        }
-        let render_scale = match render_scale_mode {
-            0 => Some("0.6666667"), // Explicit 2/3; Series S original is 1.0 in build 930.048.020.
-            1 => Some("0.75"),
-            2 => Some("0.85"),
-            3 => Some("1.0"),
-            _ => {
-                error_box(state.hwnd, "Не удалось прочитать масштаб рендера. Выберите значение в списке и повторите запуск.");
-                return;
-            }
-        };
         command.env("VICTORY_CONFIG", &config)
             .env("VICTORY_GAME_DIR", game_dir)
             .env("VICTORY_CACHE_DIR", &cache)
@@ -867,14 +878,28 @@ mod app {
             .env("VICTORY_MEMORY_CARD_MB", "512")
             .env("VICTORY_COMPILER_GUARD", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
-            .env("VICTORY_OUTPUT", &display_mode)
-            .env("VICTORY_RENDER_SCALE", render_scale.expect("validated scale"))
-            .env("VICTORY_AMBIENT", "1");
-        // Series S' native FidelityFX passes are not implemented by the host
-        // backend yet. Force the title's own temporal upscaler; its render
-        // scale is now signature-checked for both Series X and Series S.
-        if console == "series-s" {
-            command.env("VICTORY_OWN_UPSCALER", "1");
+            .env("VICTORY_OUTPUT", &display_mode);
+        if ambient {
+            command.env("VICTORY_AMBIENT", "1");
+        }
+        if use_fsr {
+            // The console title imports the Xbox FidelityFX loader ABI.
+            // VIctory's HLE translates it to AMD's PC loader and records the
+            // provider dispatch into the title's host D3D12 command list.
+            command.env("VICTORY_FSR_PC", "1")
+                .env("VICTORY_FIDELITYFX_DIR", fsr_dir.as_ref().expect("FSR directory validated"))
+                .env("VICTORY_UPSCALER", "7")
+                // A separate name keeps the legacy fixed-offset FFX patch
+                // out of the way; title_patch applies the signature-scanned
+                // render-size hook after the host provider has been loaded.
+                .env("VICTORY_FSR_SCALE", render_scale);
+        } else {
+            command.env("VICTORY_RENDER_SCALE", render_scale);
+            if console == "series-s" {
+                // Native Series S FidelityFX is not a host DXIL path. Keep
+                // the title's own temporal upscaler unless PC FSR is selected.
+                command.env("VICTORY_OWN_UPSCALER", "1");
+            }
         }
         // Same-card interpolation is opt-in. The native render path remains unchanged.
         match framegen_mode {
@@ -908,18 +933,30 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
-                append_log(state, &format!(
-                    "Масштаб рендера: {} (VICTORY_RENDER_SCALE={}).",
-                    match render_scale_mode {
-                        0 => "67%",
-                        1 => "75%",
-                        2 => "85%",
-                        3 => "100%",
-                        _ => "неизвестное значение",
-                    },
-                    render_scale.expect("validated scale")
-                ));
-                append_log(state, "Непрямое освещение включено (VICTORY_AMBIENT=1).");
+                if use_fsr {
+                    append_log(state, &format!("Апскейлер: AMD FidelityFX FSR через host bridge (VICTORY_FSR_PC=1, VICTORY_UPSCALER=7)."));
+                    append_log(state, &format!("FSR SDK: {}", fsr_dir.as_ref().expect("validated FSR directory").display()));
+                    append_log(state, &format!("Масштаб FSR: {} (VICTORY_FSR_SCALE={render_scale}).", match render_scale_mode {
+                        0 => "67%", 1 => "75%", 2 => "85%", 3 => "100%", _ => "неизвестно"
+                    }));
+                } else {
+                    append_log(state, &format!(
+                        "Масштаб рендера: {} (VICTORY_RENDER_SCALE={render_scale}).",
+                        match render_scale_mode {
+                            0 => "67%", 1 => "75%", 2 => "85%", 3 => "100%", _ => "неизвестное значение"
+                        }
+                    ));
+                    append_log(state, if console == "series-s" {
+                        "Апскейлер: собственный temporal upscaler (VICTORY_OWN_UPSCALER=1); PC FSR отключён."
+                    } else {
+                        "Апскейлер: собственный temporal upscaler Series X."
+                    });
+                }
+                append_log(state, if ambient {
+                    "Непрямое освещение: включено (VICTORY_AMBIENT=1)."
+                } else {
+                    "Непрямое освещение: выключено (переключатель лаунчера снят)."
+                });
                 append_log(state, match framegen_mode {
                     1 => "Frame Generation: same-card 2x; отображаемые кадры интерполируются, simulation FPS не меняется.",
                     2 => "Frame Generation: same-card 3x; отображаемые кадры интерполируются, simulation FPS не меняется.",
@@ -929,11 +966,6 @@ mod app {
                     "Пропуск Bink-видео включён: будет пропущен первый нелупящийся ролик."
                 } else {
                     "Пропуск Bink-видео выключен."
-                });
-                append_log(state, if console == "series-s" {
-                    "Апскейлер: собственный temporal upscaler выбран (VICTORY_OWN_UPSCALER=1); native FidelityFX пока отключён."
-                } else {
-                    "Апскейлер: собственный temporal upscaler Series X."
                 });
                 append_log(state, &format!("RAM watchdog: {}", if watchdog_enabled(state) { "включён (3 последовательных критических замера)" } else { "выключен" }));
                 append_log(state, &format!("stdout: {}", stdout_path.display()));
