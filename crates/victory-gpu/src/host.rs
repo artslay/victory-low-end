@@ -1521,6 +1521,14 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+
+    /// Whether the host adapter is AMD (VendorId == 0x1002).
+    pub(crate) fn is_amd(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .is_some_and(|desc| desc.VendorId == 0x1002)
+    }
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
