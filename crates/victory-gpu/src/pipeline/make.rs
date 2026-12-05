@@ -41,6 +41,12 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// A graphics PSO was compiled ahead of use and released after the
+    /// driver library stored it; its first draw must queue a library reload.
+    prewarmed: AtomicBool,
+    /// The worker is synchronizing an unasked graphics PSO's release with
+    /// first-use queueing; start() must take QUEUE before returning early.
+    releasing: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
 }
@@ -68,6 +74,8 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            prewarmed: AtomicBool::new(false),
+            releasing: AtomicBool::new(false),
         }
     }
 
@@ -91,7 +99,41 @@ impl Pending {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
-            let _ = self.made.set(made);
+
+            // LARP's VRAM-saving path: an unasked graphics PSO can be dropped
+            // after it has been stored in the host Pipeline Library. Its
+            // first real draw queues it again and loads it from that library.
+            // Compute PSOs stay resident, failed builds stay memoised, and
+            // graphics PSOs stay resident unless the library proved it can
+            // reload every PSO it accepted this run.
+            let can_release = made.is_some()
+                && self.graphics.is_some()
+                && workers()
+                && super::library::can_reload();
+            if can_release {
+                // Publish this before taking QUEUE. A first-use start racing
+                // the decision either wins this lock (so used is observed),
+                // or waits and requeues after RELEASED is published.
+                self.releasing.store(true, Ordering::SeqCst);
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                if should_release_unasked_graphics(
+                    made.is_some(),
+                    self.graphics.is_some(),
+                    true,
+                    true,
+                    self.used.load(Ordering::SeqCst),
+                ) {
+                    self.prewarmed.store(true, Ordering::SeqCst);
+                    self.queue_state.store(RELEASED, Ordering::Relaxed);
+                    self.releasing.store(false, Ordering::SeqCst);
+                    drop(made);
+                } else {
+                    let _ = self.made.set(made);
+                    self.releasing.store(false, Ordering::SeqCst);
+                }
+            } else {
+                let _ = self.made.set(made);
+            }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,6 +157,17 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let p = Arc::new(p);
     shared.insert(key, Arc::downgrade(&p));
     p
+}
+
+/// Whether a completed graphics PSO can be released without a later driver compile.
+fn should_release_unasked_graphics(
+    has_pipeline: bool,
+    has_graphics_state: bool,
+    cache_reloadable: bool,
+    has_workers: bool,
+    used: bool,
+) -> bool {
+    has_pipeline && has_graphics_state && cache_reloadable && has_workers && !used
 }
 
 /// Pipelines not made for being on the list of those the driver's compiler
@@ -617,7 +670,7 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    if !p.used.swap(true, Ordering::SeqCst) {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
@@ -637,7 +690,10 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if !p.prewarmed.load(Ordering::SeqCst)
+        && !p.shaders.is_empty()
+        && super::library::wanted_early(&p.key)
+    {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -745,6 +801,8 @@ const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
+/// A graphics PSO was built and cached, then released before first use.
+const RELEASED: u8 = 4;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -846,11 +904,16 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    let state = p.queue_state.load(Ordering::Relaxed);
+    if state >= priority
+        && state != RELEASED
+        && !p.releasing.load(Ordering::SeqCst)
+    {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        let previous = p.queue_state.swap(MAKING, Ordering::Relaxed);
+        if previous == NOT_QUEUED || previous == RELEASED {
             let count = begin_progress_item();
             PEAK.fetch_max(count, Ordering::Relaxed);
             p.make();
@@ -863,6 +926,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // A concurrent prewarm may have released this PSO while the first draw
+    // waited for QUEUE. Turn that state back into a fresh queue item.
+    if p.queue_state.load(Ordering::Relaxed) == RELEASED {
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+    }
+    // A duplicate title object can call early() just before the releasing
+    // worker publishes prewarmed; recheck it under the same queue lock.
+    if priority == EARLY && p.prewarmed.load(Ordering::SeqCst) {
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(begin_progress_item(), Ordering::Relaxed);
@@ -999,6 +1072,16 @@ mod tests {
         // Once the queue drains, the next batch starts from the new finished count.
         assert_eq!(progress_values(51_455, 51_455, 0), (0, 0, 0));
         assert_eq!(progress_values(51_462, 51_455, 3), (7, 10, 3));
+    }
+
+    #[test]
+    fn only_unasked_cached_graphics_pipelines_are_released() {
+        assert!(should_release_unasked_graphics(true, true, true, true, false));
+        assert!(!should_release_unasked_graphics(false, true, true, true, false));
+        assert!(!should_release_unasked_graphics(true, false, true, true, false));
+        assert!(!should_release_unasked_graphics(true, true, false, true, false));
+        assert!(!should_release_unasked_graphics(true, true, true, false, false));
+        assert!(!should_release_unasked_graphics(true, true, true, true, true));
     }
 
     #[test]
