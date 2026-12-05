@@ -161,7 +161,13 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (done, w32_form) = {
-                    let _translation = crate::timeline::span("pipeline: translate a shader");
+                    let _translation = crate::timeline::span(
+                        if self.stage == "mesh" && victory_shader::emit::emulate_mesh() {
+                            "pipeline: resolve SM6.6 emulated mesh shader"
+                        } else {
+                            "pipeline: translate a shader"
+                        },
+                    );
                     victory_shader::emit::take_last_cs_form();
                     let r = translate(&self.container);
                     (r, victory_shader::emit::take_last_cs_form())
