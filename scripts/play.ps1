@@ -27,6 +27,8 @@ $settings = @{
     VICTORY_SHOW_AFTER = '1'; VICTORY_CARD_BUFFERS_MIN_KB = '64'
     # The title's buffer of constants as a copy in the card's memory (the faster way on NVIDIA).
     VICTORY_PORT_CONSTANTS = '0'
+    # Continue past only the known +0x3e42541 title INT3 when executable code follows it.
+    VICTORY_SKIP_TITLE_ASSERTS = '1'
     # The stand-in for the ray-traced indirect light: a faint constant inside rooms, raised where a
     # room is dark; outdoors the game's own light with a floor.
     VICTORY_AMBIENT = 'constant:0.1:0.5'; VICTORY_AMBIENT_OUTSIDE = '1:0.16'
