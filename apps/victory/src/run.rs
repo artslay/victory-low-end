@@ -50,17 +50,29 @@ fn check_package_files(
             file.size
         );
     }
-    if check.missing.is_empty() {
+    for file in &check.invalid {
+        println!(
+            "invalid files  {} exists at the expected size but is unreadable or entirely zeroed",
+            shown(file.path)
+        );
+    }
+    if check.missing.is_empty() && check.invalid.is_empty() {
         return Ok(());
     }
-    let missing: Vec<String> = check
+    let mut problems: Vec<String> = check
         .missing
         .iter()
         .map(|file| format!("{} is not there: without it {}", shown(file.path), file.without))
         .collect();
+    problems.extend(
+        check
+            .invalid
+            .iter()
+            .map(|file| format!("{} exists but is unreadable or entirely zeroed", shown(file.path))),
+    );
     let message = format!(
-        "the game's files are incomplete or from a different packaging: {}. Verify the game files or restore this file from the same package as the executable",
-        missing.join("; ")
+        "the game's files are incomplete, damaged or from a different packaging: {}. Verify the game files or restore this file from the same package as the executable",
+        problems.join("; ")
     );
     println!("missing files  {message}");
     if execute && skip != Some("1") {
