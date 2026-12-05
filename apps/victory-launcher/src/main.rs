@@ -603,9 +603,10 @@ mod app {
             unsafe { SendMessageW(state.render_scale_combo, CB_SETCURSEL, 0, 0); }
         }
         unsafe {
-            EnableWindow(state.render_scale_combo, i32::from(enabled));
+            let enable = if enabled { 1 } else { 0 };
+            EnableWindow(state.render_scale_combo, enable);
             let label = GetDlgItem(state.hwnd, i32::from(ID_RENDER_SCALE_LABEL));
-            EnableWindow(label, i32::from(enabled));
+            EnableWindow(label, enable);
         }
     }
 
