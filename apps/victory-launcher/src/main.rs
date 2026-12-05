@@ -461,7 +461,7 @@ mod app {
         state.output_combo = control(state, ID_OUTPUT, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 0);
         for mode in ["1280x720", "1664x936", "1920x1080", "2560x1440"] { add_combo(state.output_combo, mode); }
         unsafe { SendMessageW(state.output_combo, CB_SETCURSEL, 2, 0); }
-        control(state, ID_RENDER_SCALE_LABEL, "STATIC", "Масштаб рендера:", 0, 0);
+        control(state, ID_RENDER_SCALE_LABEL, "STATIC", "Масштаб (Series X):", 0, 0);
         state.render_scale_combo = control(state, ID_RENDER_SCALE, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 0);
         for scale in ["67% (по умолчанию)", "75%", "85%", "100%"] { add_combo(state.render_scale_combo, scale); }
         unsafe { SendMessageW(state.render_scale_combo, CB_SETCURSEL, 0, 0); }
@@ -486,6 +486,7 @@ mod app {
         state.log = control(state, ID_LOG, "EDIT", "", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE);
         unsafe { SendMessageW(state.log, EM_SETLIMITTEXT, 1_000_000, 0); }
         apply_control_font(state);
+        update_render_scale_availability(state);
 
         if let Some(game) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
             set_text(state.game_edit, &game.to_string_lossy());
@@ -526,9 +527,9 @@ mod app {
         move_control(state, ID_CONSOLE, margin + 82, 124, 180, 160);
         move_control(state, ID_OUTPUT_LABEL, margin + 285, 128, 82, 22);
         move_control(state, ID_OUTPUT, margin + 370, 124, 150, 160);
-        move_control(state, ID_RENDER_SCALE_LABEL, margin, 168, 120, 22);
-        move_control(state, ID_RENDER_SCALE, margin + 124, 164, 135, 160);
-        move_control(state, ID_WATCHDOG, margin + 280, 168, 430, 24);
+        move_control(state, ID_RENDER_SCALE_LABEL, margin, 168, 145, 22);
+        move_control(state, ID_RENDER_SCALE, margin + 150, 164, 135, 160);
+        move_control(state, ID_WATCHDOG, margin + 305, 168, 405, 24);
         move_control(state, ID_FRAMEGEN_LABEL, margin, 199, 125, 22);
         move_control(state, ID_FRAMEGEN, margin + 130, 195, 220, 160);
         move_control(state, ID_SKIP_MOVIES, margin + 365, 199, 350, 24);
@@ -592,6 +593,20 @@ mod app {
 
     fn combo_index(hwnd: Hwnd) -> usize {
         unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0).max(0) as usize }
+    }
+
+    fn update_render_scale_availability(state: &AppState) {
+        // The native render-scale patch is documented and tested only for Series X.
+        // Series S is the 8 GB profile and must keep the fixed title scale.
+        let enabled = combo_index(state.console_combo) == 1;
+        if !enabled {
+            unsafe { SendMessageW(state.render_scale_combo, CB_SETCURSEL, 0, 0); }
+        }
+        unsafe {
+            EnableWindow(state.render_scale_combo, i32::from(enabled));
+            let label = GetDlgItem(state.hwnd, i32::from(ID_RENDER_SCALE_LABEL));
+            EnableWindow(label, i32::from(enabled));
+        }
     }
 
     fn combo_text(hwnd: Hwnd) -> String {
@@ -769,6 +784,10 @@ mod app {
         let display_mode = combo_text(state.output_combo);
         let render_scale_mode = combo_index(state.render_scale_combo);
         let framegen_mode = combo_index(state.framegen_combo);
+        if console == "series-s" && render_scale_mode != 0 {
+            error_box(state.hwnd, "Для профиля Series S (8 GB) масштаб рендера фиксирован на 67%. Настройка VICTORY_RENDER_SCALE поддерживается только профилем Series X.");
+            return;
+        }
         if !["1280x720", "1664x936", "1920x1080", "2560x1440"].contains(&display_mode.as_str()) {
             error_box(state.hwnd, "Не удалось прочитать выбранное разрешение. Выберите значение в списке и повторите запуск.");
             return;
@@ -834,13 +853,17 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
-                append_log(state, &format!("Масштаб рендера: {}", match render_scale_mode {
-                    0 => "67% (встроенный режим)",
-                    1 => "75%",
-                    2 => "85%",
-                    3 => "100%",
-                    _ => "неизвестен",
-                }));
+                append_log(state, if console == "series-s" {
+                    "Масштаб рендера: 67% (штатный предел профиля Series S, 8 GB)."
+                } else {
+                    match render_scale_mode {
+                        0 => "Масштаб рендера: 67% (встроенный режим).",
+                        1 => "Масштаб рендера: 75%.",
+                        2 => "Масштаб рендера: 85%.",
+                        3 => "Масштаб рендера: 100%.",
+                        _ => "Масштаб рендера: неизвестное значение.",
+                    }
+                });
                 append_log(state, match framegen_mode {
                     1 => "Frame Generation: same-card 2x; отображаемые кадры интерполируются, simulation FPS не меняется.",
                     2 => "Frame Generation: same-card 3x; отображаемые кадры интерполируются, simulation FPS не меняется.",
@@ -965,6 +988,7 @@ mod app {
             WM_COMMAND => {
                 match (w_param & 0xFFFF) as u16 {
                     ID_BROWSE => browse_game(state),
+                    ID_CONSOLE => update_render_scale_availability(state),
                     ID_LAUNCH => launch_game(state),
                     ID_PRECOMPILE => precompile_shaders(state),
                     _ => {}
