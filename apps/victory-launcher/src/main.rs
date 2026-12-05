@@ -784,8 +784,8 @@ mod app {
             error_box(state.hwnd, "Не удалось прочитать выбранное разрешение. Выберите значение в списке и повторите запуск.");
             return;
         }
-        let render_scale = match render_scale_mode {
-            0 => Some("0.6666667"), // Explicit 2/3 on both native upscaler variants.
+        let selected_scale = match render_scale_mode {
+            0 => None, // Keep each profile's native default (2/3).
             1 => Some("0.75"),
             2 => Some("0.85"),
             3 => Some("1.0"),
@@ -804,13 +804,17 @@ mod app {
             .env("VICTORY_COMPILER_GUARD", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
             .env("VICTORY_OUTPUT", &display_mode)
-            .env("VICTORY_RENDER_SCALE", render_scale.expect("validated scale"))
             .env("VICTORY_AMBIENT", "1");
-        // Series S uses the title's own temporal upscaler rather than the
-        // unsupported native FidelityFX path. This early hook also selects
-        // the upscaler before the render-scale lever is applied.
         if console == "series-s" {
-            command.env("VICTORY_OWN_UPSCALER", "1");
+            // Series S selects the title's FidelityFX path. Its render-size
+            // method has a separate checked patch (VICTORY_FFX_SCALE).
+            command.env("VICTORY_UPSCALER", "7");
+            if let Some(scale) = selected_scale {
+                command.env("VICTORY_FFX_SCALE", scale);
+            }
+        } else if let Some(scale) = selected_scale {
+            // Series X uses the title's own temporal upscaler.
+            command.env("VICTORY_RENDER_SCALE", scale);
         }
         // Same-card interpolation is opt-in. The native render path remains unchanged.
         match framegen_mode {
@@ -844,17 +848,17 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
-                append_log(state, &format!(
-                    "Масштаб рендера: {} (VICTORY_RENDER_SCALE={}).",
-                    match render_scale_mode {
-                        0 => "67%",
-                        1 => "75%",
-                        2 => "85%",
-                        3 => "100%",
-                        _ => "неизвестное значение",
-                    },
-                    render_scale.expect("validated scale")
-                ));
+                append_log(state, match (console, render_scale_mode) {
+                    ("series-s", 0) => "Масштаб FSR: 67% (штатный режим Series S).",
+                    ("series-s", 1) => "Масштаб FSR: 75% (VICTORY_FFX_SCALE=0.75).",
+                    ("series-s", 2) => "Масштаб FSR: 85% (VICTORY_FFX_SCALE=0.85).",
+                    ("series-s", 3) => "Масштаб FSR: 100% (VICTORY_FFX_SCALE=1.0).",
+                    ("series-x", 0) => "Масштаб рендера: 67% (штатный режим Series X).",
+                    ("series-x", 1) => "Масштаб рендера: 75% (VICTORY_RENDER_SCALE=0.75).",
+                    ("series-x", 2) => "Масштаб рендера: 85% (VICTORY_RENDER_SCALE=0.85).",
+                    ("series-x", 3) => "Масштаб рендера: 100% (VICTORY_RENDER_SCALE=1.0).",
+                    _ => "Масштаб рендера: неизвестное значение.",
+                });
                 append_log(state, "Непрямое освещение включено (VICTORY_AMBIENT=1).");
                 append_log(state, match framegen_mode {
                     1 => "Frame Generation: same-card 2x; отображаемые кадры интерполируются, simulation FPS не меняется.",
@@ -867,9 +871,9 @@ mod app {
                     "Пропуск Bink-видео выключен."
                 });
                 append_log(state, if console == "series-s" {
-                    "Апскейлер: собственный temporal upscaler принудительно выбран (VICTORY_OWN_UPSCALER=1)."
+                    "Апскейлер: FidelityFX FSR выбран (VICTORY_UPSCALER=7)."
                 } else {
-                    "Апскейлер: штатный Series X."
+                    "Апскейлер: собственный temporal upscaler Series X."
                 });
                 append_log(state, &format!("RAM watchdog: {}", if watchdog_enabled(state) { "включён (3 последовательных критических замера)" } else { "выключен" }));
                 append_log(state, &format!("stdout: {}", stdout_path.display()));
