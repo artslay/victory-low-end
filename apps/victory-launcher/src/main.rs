@@ -91,7 +91,7 @@ mod app {
     const ID_PROGRESS: u16 = 15;
     const ID_FRAMEGEN_LABEL: u16 = 16;
     const ID_FRAMEGEN: u16 = 17;
-    const ID_SKIP_TITLE_LOGO: u16 = 18;
+    const ID_SKIP_MOVIES: u16 = 18;
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -261,7 +261,7 @@ mod app {
         output_combo: Hwnd,
         watchdog_check: Hwnd,
         framegen_combo: Hwnd,
-        skip_title_logo_check: Hwnd,
+        skip_movies_check: Hwnd,
         launch_button: Hwnd,
         precompile_button: Hwnd,
         status: Hwnd,
@@ -433,7 +433,7 @@ mod app {
         for id in [
             ID_TITLE, ID_GAME_LABEL, ID_GAME, ID_BROWSE, ID_CONSOLE_LABEL,
             ID_CONSOLE, ID_OUTPUT_LABEL, ID_OUTPUT, ID_WATCHDOG, ID_PRECOMPILE,
-            ID_FRAMEGEN_LABEL, ID_FRAMEGEN, ID_SKIP_TITLE_LOGO,
+            ID_FRAMEGEN_LABEL, ID_FRAMEGEN, ID_SKIP_MOVIES,
             ID_LAUNCH, ID_STATUS, ID_LOG_LABEL, ID_LOG,
         ] {
             let hwnd = unsafe { GetDlgItem(state.hwnd, i32::from(id)) };
@@ -465,8 +465,8 @@ mod app {
         add_combo(state.framegen_combo, "Same-card 2x (RX 5700 XT)");
         add_combo(state.framegen_combo, "Same-card 3x (RX 5700 XT)");
         unsafe { SendMessageW(state.framegen_combo, CB_SETCURSEL, 0, 0); }
-        state.skip_title_logo_check = control(state, ID_SKIP_TITLE_LOGO, "BUTTON", "Не показывать логотип игры в иконке окна", BS_AUTOCHECKBOX, 0);
-        unsafe { SendMessageW(state.skip_title_logo_check, BM_SETCHECK, BST_UNCHECKED as usize, 0); }
+        state.skip_movies_check = control(state, ID_SKIP_MOVIES, "BUTTON", "Пропуск заставок и вступительных роликов (Bink)", BS_AUTOCHECKBOX, 0);
+        unsafe { SendMessageW(state.skip_movies_check, BM_SETCHECK, BST_UNCHECKED as usize, 0); }
         state.precompile_button = control(state, ID_PRECOMPILE, "BUTTON", "Компиляция шейдеров", 0, 0);
         state.launch_button = control(state, ID_LAUNCH, "BUTTON", "Запустить игру", 0, 0);
         state.status = control(state, ID_STATUS, "STATIC", "Готово к запуску", 0, 0);
@@ -521,7 +521,7 @@ mod app {
         move_control(state, ID_WATCHDOG, margin, 168, 310, 24);
         move_control(state, ID_FRAMEGEN_LABEL, margin, 199, 125, 22);
         move_control(state, ID_FRAMEGEN, margin + 130, 195, 220, 160);
-        move_control(state, ID_SKIP_TITLE_LOGO, margin + 365, 199, 350, 24);
+        move_control(state, ID_SKIP_MOVIES, margin + 365, 199, 350, 24);
         move_control(state, ID_PRECOMPILE, margin, 232, 190, 36);
         move_control(state, ID_LAUNCH, width - margin - 180, 232, 180, 36);
         move_control(state, ID_STATUS, margin, 275, width - margin * 2, 24);
@@ -791,8 +791,12 @@ mod app {
             }
             _ => {}
         }
-        if unsafe { SendMessageW(state.skip_title_logo_check, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize {
-            command.env("VICTORY_SKIP_TITLE_LOGO", "1");
+        let skip_movies = unsafe {
+            SendMessageW(state.skip_movies_check, BM_GETCHECK, 0, 0)
+        } == BST_CHECKED as isize;
+        if skip_movies {
+            // The runtime wraps BinkWait/BinkNextFrame for non-looping movies.
+            command.env("VICTORY_SKIP_MOVIES", "1");
         }
 
         match command.spawn() {
@@ -812,10 +816,10 @@ mod app {
                     2 => "Frame Generation: same-card 3x; отображаемые кадры интерполируются, simulation FPS не меняется.",
                     _ => "Frame Generation: выключена.",
                 });
-                append_log(state, if unsafe { SendMessageW(state.skip_title_logo_check, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize {
-                    "Логотип окна: отключён."
+                append_log(state, if skip_movies {
+                    "Пропуск Bink-видео включён: пропускаются нелупящиеся ролики."
                 } else {
-                    "Логотип окна: настройки игры."
+                    "Пропуск Bink-видео выключен."
                 });
                 append_log(state, if console == "series-s" {
                     "Апскейлер: запрошен native title path (VICTORY_UPSCALER=6); результат патча см. в stderr."
@@ -967,7 +971,7 @@ mod app {
             hwnd: std::ptr::null_mut(), instance, game_edit: std::ptr::null_mut(),
             console_combo: std::ptr::null_mut(), output_combo: std::ptr::null_mut(),
             watchdog_check: std::ptr::null_mut(), framegen_combo: std::ptr::null_mut(),
-            skip_title_logo_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
+            skip_movies_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
             root, child: None, shader_child: None,
