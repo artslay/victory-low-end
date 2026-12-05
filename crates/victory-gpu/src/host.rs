@@ -15011,6 +15011,10 @@ fn title_logo(dir: &std::path::Path, attribute: &str) -> Option<std::path::PathB
 
 /// Applies VICTORY_ICON or the title's MicrosoftGame.config logos to the window.
 fn set_title_icon(hwnd: HWND) {
+    if std::env::var("VICTORY_SKIP_TITLE_LOGO").as_deref() == Ok("1") {
+        tracing::info!("title window logo icon disabled by launcher");
+        return;
+    }
     let own = std::env::var_os("VICTORY_ICON").and_then(|path| std::fs::read(path).ok());
     for (attribute, which) in [("Square150x150Logo", ICON_BIG), ("Square44x44Logo", ICON_SMALL)] {
         let logo = || title_logo(TITLE_DIR.get()?, attribute).and_then(|path| std::fs::read(path).ok());
