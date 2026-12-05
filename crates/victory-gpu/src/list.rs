@@ -396,6 +396,10 @@ fn closed_list() -> Option<crate::host::HostList> {
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
+        for Detached { _uploads, _state, .. } in lists {
+            give_state(_state);
+            drop(_uploads);
+        }
         return;
     }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
