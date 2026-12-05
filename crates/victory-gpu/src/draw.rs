@@ -1760,69 +1760,143 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+/// Whether completed draw states are recycled with a bounded retained-capacity
+/// budget (`VICTORY_STATE_POOL=0`: disabled).
+#[cfg(windows)]
+pub(crate) fn state_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STATE_POOL").is_none_or(|v| v != "0"))
+}
+
 impl State {
-    pub(crate) fn reset(&mut self, pipeline: This) {
-        if crate::live_off!(crate::switch::LiveFlag::ResetReuse, "VICTORY_RESET_REUSE") {
-            if !self.dynamic.is_empty() {
-                if crate::descriptor::batch_free() {
-                    crate::descriptor::release_dynamic_batch(&self.dynamic, true);
-                } else {
-                    for &(heap, first, n) in &self.dynamic {
-                        crate::descriptor::release_dynamic(heap, first, n, true);
-                    }
+    /// Clears a completed recording while retaining CPU container capacity.
+    /// Dynamic descriptor slots are returned before any state that names them
+    /// is released, just as in Drop/reset.
+    #[cfg(windows)]
+    fn clear_reuse(&mut self, pipeline: usize) {
+        if !self.dynamic.is_empty() {
+            if crate::descriptor::batch_free() {
+                crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+            } else {
+                for &(heap, first, n) in &self.dynamic {
+                    crate::descriptor::release_dynamic(heap, first, n, true);
                 }
-                self.dynamic.clear();
             }
-            self.pipeline = pipeline as usize;
-            self.heaps = [0; 2];
-            self.graphics.clear();
-            self.compute.clear();
-            self.vertex = [VertexView::default(); 32];
-            self.index = IndexView::default();
-            self.targets.clear();
-            self.depth = 0;
-            self.depth_state = 0;
-            self.topology = 0;
-            self.topology_set = false;
-            self.target_handles.clear();
-            self.depth_handle = 0;
-            self.targets_set = false;
-            self.targets_ready.set(None);
-            self.heap_buffers_done.set((0, 0));
-            self.host_targets = None;
-            self.viewports.clear();
-            self.scissors.clear();
-            self.blend = None;
-            self.stencil = None;
-            self.depth_bounds = None;
-            self.window = None;
-            self.batch = None;
-            #[cfg(feature = "diagnostics")]
-            self.user.clear();
-            self.ambient_tables.clear();
-            self.host_pipeline = 0;
-            self.host_roots = [0; 2];
-            self.host_heaps = [0; 2];
-            self.host_heaps_set = false;
-            self.fresh_tables.clear();
-            self.fresh_tables_content.clear();
-            self.root_srv_slots.clear();
-            self.root_uav_slots.clear();
-            self.emu_batch.clear();
-            self.emu_batch_scratch.clear();
-            self.emu_flat_binds.clear();
-            self.emu_flat_consts.clear();
-            self.emu_cs_flat_binds.clear();
-            self.emu_cs_flat_consts.clear();
-            self.emu_last_bound_pso = 0;
-            self.emu_last_kept = [0; 5];
-            self.emu_packed = false;
-            self.emu_packed_est = 0;
-            self.tables_gone = false;
-            self.recording = 0;
-            self.state_cache.invalidate_all();
+            self.dynamic.clear();
+        }
+        self.pipeline = pipeline;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.clear();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.targets_ready.set(None);
+        self.heap_buffers_done.set((0, 0));
+        self.host_targets = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.window = None;
+        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+        self.fresh_tables.clear();
+        self.fresh_tables_content.clear();
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.emu_batch.clear();
+        self.emu_batch_scratch.clear();
+        self.emu_flat_binds.clear();
+        self.emu_flat_consts.clear();
+        self.emu_cs_flat_binds.clear();
+        self.emu_cs_flat_consts.clear();
+        self.emu_last_bound_pso = 0;
+        self.emu_last_kept = [0; 5];
+        self.emu_packed = false;
+        self.emu_packed_est = 0;
+        self.tables_gone = false;
+        self.recording = 0;
+        self.state_cache.invalidate_all();
+        self.dispatch_grid = None;
+    }
+
+    /// Approximate retained CPU allocation for the bounded completed-state pool.
+    /// Hash-map buckets are conservatively charged at twice their entry size.
+    #[cfg(windows)]
+    pub(crate) fn pool_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut bytes = 0usize;
+        macro_rules! vec_bytes {
+            ($field:ident, $ty:ty) => {
+                bytes = bytes.saturating_add(self.$field.capacity().saturating_mul(size_of::<$ty>()));
+            };
+        }
+        macro_rules! map_bytes {
+            ($field:ident, $entry:ty) => {
+                bytes = bytes.saturating_add(
+                    self.$field.capacity().saturating_mul(size_of::<$entry>().saturating_mul(2)),
+                );
+            };
+        }
+        vec_bytes!(graphics, Root);
+        vec_bytes!(compute, Root);
+        vec_bytes!(targets, usize);
+        vec_bytes!(target_handles, u64);
+        vec_bytes!(viewports, D3D12_VIEWPORT);
+        vec_bytes!(scissors, RECT);
+        vec_bytes!(ambient_tables, (u8, u32));
+        vec_bytes!(dynamic, (usize, u32, u32));
+        vec_bytes!(emu_batch, PendingEmuDraw);
+        vec_bytes!(emu_batch_scratch, PendingEmuDraw);
+        vec_bytes!(emu_flat_binds, FlatGfxBind);
+        vec_bytes!(emu_flat_consts, u32);
+        vec_bytes!(emu_cs_flat_binds, FlatGfxBind);
+        vec_bytes!(emu_cs_flat_consts, u32);
+        #[cfg(feature = "diagnostics")]
+        vec_bytes!(user, u32);
+        map_bytes!(fresh_tables, ((u64, u32, u64), FreshTable));
+        map_bytes!(fresh_tables_content, ((usize, u32, u64, u64, u64), (u64, FreshTable)));
+        map_bytes!(root_srv_slots, ((usize, u64), RootSlot));
+        map_bytes!(root_uav_slots, ((usize, u64), RootSlot));
+        if let Some((targets, _)) = &self.host_targets {
+            bytes = bytes.saturating_add(targets.capacity().saturating_mul(size_of::<TargetKey>()));
+        }
+        bytes
+    }
+
+    /// A submitted State is reusable only after its GPU submission has run.
+    #[cfg(windows)]
+    pub(crate) fn clear_for_pool(&mut self) {
+        self.clear_reuse(0);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reset(&mut self, pipeline: This) {
+        if state_pool_on() || crate::live_off!(crate::switch::LiveFlag::ResetReuse, "VICTORY_RESET_REUSE") {
+            self.clear_reuse(pipeline as usize);
             return;
         }
+        *self = State::default();
+        self.pipeline = pipeline as usize;
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;
     }
