@@ -241,6 +241,8 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // Route Bink movie imports through the optional intro/movie skipper.
+    let with_dlls = victory_hle::modules::bink::SkipMovies::from_env(&with_dlls, &dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -258,6 +260,8 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // The title has all imports bound; release the temporary resolver wrapper.
+    drop(with_dlls);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
