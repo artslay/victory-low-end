@@ -207,13 +207,28 @@ fn wide(path: *const u16) -> Wide {
     Wide(path, host)
 }
 
-/// Every title path at debug level, with the host path if rewritten.
+/// Title paths are normally debug-only. TTD stores are logged at info
+/// level so a missing or misdirected graphics-store lookup is visible in
+/// ordinary launch logs without enabling noisy filesystem tracing.
 fn trace(path: &[u16], host: Option<&[u16]>) {
-    tracing::debug!(
-        path = %String::from_utf16_lossy(path),
-        host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
-        "title path"
-    );
+    let path_text = String::from_utf16_lossy(path);
+    let is_ttd_path = {
+        let lower = path_text.to_ascii_lowercase();
+        lower.contains("\\ttdb\\") || lower.ends_with(".ttpf")
+    };
+    if is_ttd_path {
+        tracing::info!(
+            path = %path_text,
+            host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
+            "title TTD path requested"
+        );
+    } else {
+        tracing::debug!(
+            path = %path_text,
+            host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
+            "title path"
+        );
+    }
 }
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
