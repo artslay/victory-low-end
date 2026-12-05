@@ -233,6 +233,46 @@ pub fn own_scale_code(scale: f32) -> Vec<u8> {
     c
 }
 
+/// Bytes written by `victory_loader::hooks::resolution_levers` to fix the
+/// title's own upscaler minimum and maximum to the requested render scale.
+const OWN_SCALE_MAX: (usize, [u8; 8]) = (
+    0x28f1e87,
+    [0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00],
+);
+
+fn own_scale_hooks_match(actual_min: &[u8], actual_max: &[u8], scale: f32) -> bool {
+    actual_min == own_scale_code(scale)
+        && actual_max == OWN_SCALE_MAX.1
+}
+
+/// The loader's early hooks run while mapping the image, before this module
+/// applies the legacy resolution switches. Recognize their exact result so
+/// the second patch pass does not mistake an already-applied 1.0/0.75/etc.
+/// scale for an unsupported title build.
+///
+/// # Safety
+/// The image stays mapped and `size` bytes are readable at `base`.
+unsafe fn own_scale_already_applied(base: usize, size: usize, scale: f32) -> bool {
+    let Some(min_end) = OWN_SCALE.at.checked_add(OWN_SCALE.bytes.len()) else {
+        return false;
+    };
+    let Some(max_end) = OWN_SCALE_MAX.0.checked_add(OWN_SCALE_MAX.1.len()) else {
+        return false;
+    };
+    if min_end > size || max_end > size {
+        return false;
+    }
+    // SAFETY: both ranges were checked against the mapped image size.
+    let actual_min = unsafe {
+        std::slice::from_raw_parts((base + OWN_SCALE.at) as *const u8, OWN_SCALE.bytes.len())
+    };
+    // SAFETY: both ranges were checked against the mapped image size.
+    let actual_max = unsafe {
+        std::slice::from_raw_parts((base + OWN_SCALE_MAX.0) as *const u8, OWN_SCALE_MAX.1.len())
+    };
+    own_scale_hooks_match(actual_min, actual_max, scale)
+}
+
 /// What goes at [`FFX_SCALE`] for `scale`: both loads read `scale`, written
 /// into the padding at +0x64.
 pub fn ffx_scale_code(scale: f32) -> Vec<u8> {
@@ -299,6 +339,10 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
+fn render_scale_requested_is_valid(value: &str) -> bool {
+    value.parse::<f32>().is_ok_and(|scale| (0.5..=1.0).contains(&scale))
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -331,6 +375,27 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> bool {
 
     let mut render_scale_failed = false;
     for (site, code, value) in asked {
+        // windows.rs applies the newer resolution hooks while mapping the image.
+        // If both own-upscaler instructions already have the exact requested
+        // values, this legacy pass must accept them rather than report Differs.
+        if site.at == OWN_SCALE.at
+            && render_scale_requested_is_valid(&value)
+            // SAFETY: the caller guarantees the mapped image remains readable.
+            && unsafe { own_scale_already_applied(base, size, value.parse().unwrap_or(f32::NAN)) }
+        {
+            tracing::info!(
+                site = format_args!("{:#x}", site.at),
+                what = site.what,
+                value,
+                "resolution: already applied by loader hooks"
+            );
+            println!(
+                "resolution: {} ({value}) at title+{:#x}: Already",
+                site.what,
+                site.at
+            );
+            continue;
+        }
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
         let offset = format!("{:#x}", site.at);
@@ -442,6 +507,15 @@ mod tests {
         assert_eq!(c[48], 0xeb);
         assert_eq!(50 + c[49] as usize, 61, "jmp lands at the end");
         assert!(c[50..].iter().all(|&x| x == 0xcc));
+    }
+
+    #[test]
+    fn recognizes_render_scale_already_applied_by_loader_hooks() {
+        let scale = own_scale_code(1.0);
+        let max = OWN_SCALE_MAX.1;
+        assert!(own_scale_hooks_match(&scale, &max, 1.0));
+        assert!(!own_scale_hooks_match(&scale, &max, 0.75));
+        assert!(!own_scale_hooks_match(&scale, &[0; 8], 1.0));
     }
 
     #[test]
