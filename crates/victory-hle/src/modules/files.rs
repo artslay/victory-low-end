@@ -605,7 +605,7 @@ pub extern "system" fn ReadFile(
         let mut beside = vec![0u8; len as usize];
         let mut n = 0u32;
         done = host_read(file, beside.as_mut_ptr(), len, &mut n, overlapped);
-        // SAFETY: `buffer` has room for `len`; at most `n` bytes are copied.
+        // SAFETY: the title buffer holds len bytes; at most n bytes are copied.
         unsafe {
             error = windows_sys::Win32::Foundation::GetLastError();
             if done != 0 {
@@ -616,24 +616,57 @@ pub extern "system" fn ReadFile(
             }
         }
     }
-    // shortcut: a read that goes on after the call (overlapped) is written
-    // into pages the kernel has locked by now: it lands all the same, but a
-    // refresh that guards its blocks before it does will not see it.
+    // A read that goes on after the call completes into the locked pages.
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
     }
-    if done == 0 && error == windows_sys::Win32::Foundation::ERROR_NOACCESS {
+    if done == 0 && no_access(error) {
         static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
-            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, "ReadFile: the title's buffer could not be written");
+            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, error, "ReadFile: the title's buffer could not be written");
         }
     }
     drop(writing);
     // SAFETY: as above.
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done
+}
+
+fn no_access(error: u32) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_USER_BUFFER, ERROR_NOACCESS};
+    matches!(error, ERROR_NOACCESS | ERROR_INVALID_USER_BUFFER)
+}
+
+fn before_overlapped(overlapped: *mut c_void) {
+    if !overlapped.is_null() {
+        super::xmem::before_kernel_write(overlapped as usize, 32);
+    }
+}
+
+fn refused(what: &'static str, buffer: usize, len: usize, error: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 256 && !n.is_power_of_two() {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut::<c_void>(); 24];
+    // SAFETY: room for as many frames as requested.
+    let got = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let image = crate::runtime::main_image().unwrap_or(usize::MAX);
+    let caller = frames[..got as usize].iter().map(|&at| at as usize).find(|&at| at >= image && at - image < 1 << 30);
+    tracing::warn!(
+        n,
+        buffer = format_args!("{buffer:#x}"),
+        len,
+        error,
+        streamed = super::xmem::streamed(buffer, len),
+        by = caller.map(|at| format!("title+{:#x}", at - image)),
+        "{what}: the kernel could not use the title's memory"
+    );
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
