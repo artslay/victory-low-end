@@ -1028,9 +1028,9 @@ fn spawn_worker(screens_only: bool) -> bool {
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
-                if p.was_slow.load(Ordering::Relaxed) {
+                if p.was_slow.swap(false, Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.slow_now -= 1;
+                    queue.slow_now = queue.slow_now.saturating_sub(1);
                     AVAILABLE.notify_all();
                 }
                 if finish_progress_item() == 0 {
