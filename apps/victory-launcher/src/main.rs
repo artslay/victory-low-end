@@ -647,8 +647,10 @@ mod app {
     }
 
     fn fsr_enabled(state: &AppState) -> bool {
-        unsafe { SendMessageW(state.fsr_check, BM_GETCHECK, 0, 0) == BST_CHECKED }
-            && combo_index(state.console_combo) == 0
+        let checked: bool =
+            unsafe { SendMessageW(state.fsr_check, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+        let profile_index: usize = combo_index(state.console_combo);
+        checked && profile_index == 0usize
     }
 
     fn selected_fsr_dir(state: &AppState) -> Result<PathBuf, String> {
@@ -859,6 +861,8 @@ mod app {
             None
         };
 
+        let keep_amd_glass_prepass = std::env::var_os("VICTORY_AMD_GLASS_PREPASS")
+            .is_some_and(|value| value.to_string_lossy() == "1");
         let mut command = Command::new(&runtime);
         command.arg("run").arg(&game).arg("--console").arg(console).arg("--execute")
             .current_dir(&state.root).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr))
@@ -879,6 +883,9 @@ mod app {
             .env("VICTORY_COMPILER_GUARD", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
             .env("VICTORY_OUTPUT", &display_mode);
+        if keep_amd_glass_prepass {
+            command.env("VICTORY_AMD_GLASS_PREPASS", "1");
+        }
         if ambient {
             command.env("VICTORY_AMBIENT", "1");
         }
