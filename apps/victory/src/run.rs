@@ -652,7 +652,6 @@ mod package_file_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
     #[test]
     fn right_sized_zeroed_required_files_stop_execution() {
