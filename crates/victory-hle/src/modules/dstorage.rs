@@ -1636,8 +1636,6 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
 /// A compressed request's source: borrowed from title memory, or read
 /// into a reusable buffer owned by this worker thread.
 fn with_source<R>(
@@ -1955,6 +1953,34 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    thread_local! {
+        static TEST_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn scratch_reuses_worker_buffer_and_falls_back_when_reentered() {
+        let first = scratch(&TEST_SCRATCH, 16, |bytes| {
+            bytes.fill(0x31);
+            bytes.as_ptr() as usize
+        });
+        let second = scratch(&TEST_SCRATCH, 16, |bytes| {
+            assert!(bytes.iter().all(|&byte| byte == 0x31));
+            bytes.as_ptr() as usize
+        });
+        assert_eq!(first, second, "the per-worker allocation is retained");
+
+        scratch(&TEST_SCRATCH, 16, |outer| {
+            outer.fill(0x44);
+            let outer_ptr = outer.as_ptr() as usize;
+            let inner = scratch(&TEST_SCRATCH, 16, |temporary| {
+                temporary.fill(0x55);
+                temporary.as_ptr() as usize
+            });
+            assert_ne!(outer_ptr, inner, "a nested borrow uses a temporary allocation");
+            assert!(outer.iter().all(|&byte| byte == 0x44));
+        });
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
