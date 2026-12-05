@@ -676,6 +676,8 @@ fn refused(what: &'static str, buffer: usize, len: usize, error: u32) {
 /// user mode, where a guarded block faults into the guard like the title's
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
+/// The host CRT reads directly into the caller's buffer through the kernel.
+/// Keep streamed title pages writable by the title's memory handler.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let len = size.saturating_mul(count);
     super::xmem::before_kernel_write(buffer as usize, len);
