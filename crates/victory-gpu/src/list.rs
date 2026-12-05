@@ -591,7 +591,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: spare_state(),
+                        _state: Default::default(),
                     },
                 )
             })
