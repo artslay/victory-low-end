@@ -632,9 +632,9 @@ mod app {
             EnableWindow(state.render_scale_combo, 1);
             let scale_label = GetDlgItem(state.hwnd, i32::from(ID_RENDER_SCALE_LABEL));
             EnableWindow(scale_label, 1);
-            let enabled = i32::from(series_s);
+            let enabled = if series_s { 1 } else { 0 };
             EnableWindow(state.fsr_check, enabled);
-            let path_enabled = i32::from(series_s && fsr_selected);
+            let path_enabled = if series_s && fsr_selected { 1 } else { 0 };
             EnableWindow(state.fsr_dir_edit, path_enabled);
             EnableWindow(state.fsr_browse, path_enabled);
             let fsr_label = GetDlgItem(state.hwnd, i32::from(ID_FSR_DIR_LABEL));
@@ -666,7 +666,7 @@ mod app {
         if !upscaler.is_file() {
             return Err(format!("Не найден FSR upscaler provider:\n{}", upscaler.display()));
         }
-        dir.canonicalize().or(Ok(dir)).map_err(|e| format!("Не удалось открыть каталог AMD FSR: {e}"))
+        Ok(dir.canonicalize().unwrap_or(dir))
     }
 
     fn combo_text(hwnd: Hwnd) -> String {
@@ -995,6 +995,41 @@ mod app {
         }
     }
 
+    fn browse_fsr(state: &AppState) {
+        let mut buffer = vec![0u16; 32_768];
+        let filter: Vec<u16> =
+            "AMD FidelityFX loader (amd_fidelityfx_loader_dx12.dll)\\0amd_fidelityfx_loader_dx12.dll\\0Все файлы (*.*)\\0*.*\\0\\0"
+                .encode_utf16()
+                .collect();
+        let title = wide("Выберите amd_fidelityfx_loader_dx12.dll из каталога AMD FSR SDK");
+        let mut dialog: OpenFileNameW = unsafe { zeroed() };
+        dialog.struct_size = size_of::<OpenFileNameW>() as u32;
+        dialog.owner = state.hwnd;
+        dialog.filter = filter.as_ptr();
+        dialog.filter_index = 1;
+        dialog.file = buffer.as_mut_ptr();
+        dialog.max_file = buffer.len() as u32;
+        dialog.title = title.as_ptr();
+        dialog.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if unsafe { GetOpenFileNameW(&mut dialog) } != 0 {
+            let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            let selected = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
+            if !selected
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("amd_fidelityfx_loader_dx12.dll"))
+            {
+                error_box(
+                    state.hwnd,
+                    "Выберите именно amd_fidelityfx_loader_dx12.dll. Рядом должен находиться amd_fidelityfx_upscaler_dx12.dll.",
+                );
+                return;
+            }
+            if let Some(dir) = selected.parent() {
+                set_text(state.fsr_dir_edit, &dir.to_string_lossy());
+            }
+        }
+    }
+
     fn poll_child(state: &mut AppState) {
         // Stream compiler stdout/stderr into the same GUI log while it runs.
         poll_shader_output(state, false);
@@ -1076,7 +1111,8 @@ mod app {
             WM_COMMAND => {
                 match (w_param & 0xFFFF) as u16 {
                     ID_BROWSE => browse_game(state),
-                    ID_CONSOLE => update_render_scale_availability(state),
+                    ID_CONSOLE | ID_FSR => update_render_scale_availability(state),
+                    ID_FSR_BROWSE => browse_fsr(state),
                     ID_LAUNCH => launch_game(state),
                     ID_PRECOMPILE => precompile_shaders(state),
                     _ => {}
@@ -1114,7 +1150,10 @@ mod app {
             console_combo: std::ptr::null_mut(), output_combo: std::ptr::null_mut(),
             render_scale_combo: std::ptr::null_mut(), watchdog_check: std::ptr::null_mut(),
             framegen_combo: std::ptr::null_mut(),
-            skip_movies_check: std::ptr::null_mut(), launch_button: std::ptr::null_mut(),
+            skip_movies_check: std::ptr::null_mut(),
+            ambient_check: std::ptr::null_mut(), fsr_check: std::ptr::null_mut(),
+            fsr_dir_edit: std::ptr::null_mut(), fsr_browse: std::ptr::null_mut(),
+            launch_button: std::ptr::null_mut(),
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
             root, child: None, shader_child: None,
@@ -1123,7 +1162,7 @@ mod app {
         };
         let raw = Box::into_raw(Box::new(state));
         let hwnd = unsafe { CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100, 100, 800, 590, std::ptr::null_mut(), std::ptr::null_mut(), instance, raw as *mut c_void) };
+            100, 100, 800, 700, std::ptr::null_mut(), std::ptr::null_mut(), instance, raw as *mut c_void) };
         if hwnd.is_null() { unsafe { drop(Box::from_raw(raw)); } error_box(std::ptr::null_mut(), "Не удалось создать окно лаунчера."); return; }
         unsafe { ShowWindow(hwnd, SW_SHOWNORMAL); UpdateWindow(hwnd); }
         let mut message: Msg = unsafe { zeroed() };
