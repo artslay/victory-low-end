@@ -12449,7 +12449,8 @@ const BUFFERS: u32 = 2;
 enum PresentOutput {
     Direct(IDXGISwapChain3),
     IgpuFg(crate::igpu_fg::IgpuBridge),
-    /// Transient placeholder while dropping `Direct` to release `hwnd` before attaching `IgpuFg`.
+    SameFg(crate::igpu_fg::SameCardBridge),
+    /// Transient placeholder while dropping `Direct` to release `hwnd` before attaching FG.
     Detached,
 }
 
@@ -12986,16 +12987,26 @@ impl Host {
                     p.copy.reset();
                     p.copy.close();
                     p.output = PresentOutput::Detached;
-                    match crate::igpu_fg::IgpuBridge::from_prepared(self, p.hwnd, width, height, format, prepared) {
-                        Ok(bridge) => {
-                            p.output = PresentOutput::IgpuFg(bridge);
+                    let attach = match prepared {
+                        crate::igpu_fg::PreparedFg::Igpu(p_igpu) => {
+                            crate::igpu_fg::IgpuBridge::from_prepared(self, p.hwnd, width, height, format, p_igpu)
+                                .map(PresentOutput::IgpuFg)
+                        }
+                        crate::igpu_fg::PreparedFg::Same(p_same) => {
+                            crate::igpu_fg::SameCardBridge::from_prepared(self, p.hwnd, width, height, format, p_same)
+                                .map(PresentOutput::SameFg)
+                        }
+                    };
+                    match attach {
+                        Ok(output) => {
+                            p.output = output;
                             if p.format != format {
                                 p.composer = None;
                             }
                             (p.width, p.height, p.format) = (width, height, format);
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "dual-GPU iGPU Frame Generation attach failed; keeping primary GPU");
+                            tracing::warn!(%error, "Frame Generation attach failed; keeping primary GPU");
                             match self.create_direct_swap_chain(p.hwnd, width, height, format) {
                                 Ok(sc) => {
                                     p.output = PresentOutput::Direct(sc);
@@ -13036,6 +13047,7 @@ impl Host {
                         .map_err(|e| format!("{e}"))
                 },
                 PresentOutput::IgpuFg(fg) => fg.resize(self, width, height, format).map_err(|e| format!("{e}")),
+                PresentOutput::SameFg(fg) => fg.resize(self, width, height, format).map_err(|e| format!("{e}")),
                 PresentOutput::Detached => Err("swap chain detached".to_owned()),
             };
             match resized {
@@ -13081,6 +13093,7 @@ impl Host {
                     b
                 }
                 PresentOutput::IgpuFg(fg) => fg.target.clone(),
+                PresentOutput::SameFg(fg) => fg.target.clone(),
                 PresentOutput::Detached => return None,
             };
             // Sent ahead ([`late_free_present`]) unless the frame is to be
@@ -13252,6 +13265,20 @@ impl Host {
                     }
                     slot
                 }
+                PresentOutput::SameFg(fg) => {
+                    if !composed && state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        list.ResourceBarrier(&[transition(
+                            texture,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            state,
+                        )]);
+                    }
+                    let slot = fg.record_handoff(list);
+                    if slot.is_none() {
+                        fg.finish_without_handoff(list);
+                    }
+                    slot
+                }
                 PresentOutput::Detached => None,
             };
             copy.close();
@@ -13277,8 +13304,18 @@ impl Host {
                     0
                 }
             };
-            if let (PresentOutput::IgpuFg(fg), Some(sidx)) = (&mut p.output, igpu_slot) {
-                fg.notify_submitted(self, sidx, hud_rect);
+            match &mut p.output {
+                PresentOutput::IgpuFg(fg) => {
+                    if let Some(sidx) = igpu_slot {
+                        fg.notify_submitted(self, sidx, hud_rect);
+                    }
+                }
+                PresentOutput::SameFg(fg) => {
+                    if let Some(sidx) = igpu_slot {
+                        fg.notify_submitted(self, sidx, hud_rect);
+                    }
+                }
+                PresentOutput::Direct(_) | PresentOutput::Detached => {}
             }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
@@ -13298,6 +13335,10 @@ impl Host {
                 PresentOutput::Direct(sc) if !handed => sc.Present(0, DXGI_PRESENT(0)),
                 PresentOutput::Direct(_) => windows::Win32::Foundation::S_OK,
                 PresentOutput::IgpuFg(fg) => {
+                    fg.pace_frame();
+                    windows::Win32::Foundation::S_OK
+                }
+                PresentOutput::SameFg(fg) => {
                     fg.pace_frame();
                     windows::Win32::Foundation::S_OK
                 }
