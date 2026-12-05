@@ -11,9 +11,6 @@
 //! - `VICTORY_FSR_SCALE=<scale>` sets the host FSR render scale;
 //!   `VICTORY_FFX_SCALE` remains a compatibility alias for manual launches.
 //!   The Series S profile's default is about two thirds of the output.
-//!   1080p for a 4K output, 0.6667: 1440p). On Series X it is 1.0, so with
-//!   FidelityFX forced on the title renders at full output size, more than
-//!   its memory plan allows.
 //!
 //! No title address is kept here: each finds its code by a byte pattern
 //! (call and RIP-relative offsets left open) that must match exactly once in
@@ -86,9 +83,10 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
         }
         (Some(Some(scale)), Some(Some(picker))) => {
             if !scale.write(image)? {
-                eprintln!("VIctory: upscaler picker left alone without its render scale");
-            } else if !picker.write(image)? {
-                bail!("only the FidelityFX render scale was patched, not the upscaler picker");
+                bail!("the FSR render scale could not be patched; the upscaler picker was left unchanged");
+            }
+            if !picker.write(image)? {
+                bail!("only the FSR render scale was patched, not the upscaler picker");
             }
         }
         (Some(_), Some(_)) => {
