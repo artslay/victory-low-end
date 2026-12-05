@@ -30,8 +30,10 @@ use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
 
-/// The PC build's upscaler, which has the five functions itself.
-const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
+/// AMD's API loader. It exposes the five FFX API entry points and loads
+/// amd_fidelityfx_upscaler_dx12.dll from this same directory as the effect
+/// provider. Loading the effect DLL directly does not provide the API loader.
+const DLL: &str = "amd_fidelityfx_loader_dx12.dll";
 
 // Return codes.
 const OK: u32 = 0;
@@ -1023,6 +1025,11 @@ mod tests {
     /// FSR 4.1.2 where the SDK offers it; otherwise the newest 3.1, which
     /// is what a card without FSR 4 is offered; with neither, said so.
     #[test]
+    #[test]
+    fn uses_the_sdk_api_loader_not_the_upscaler_provider_dll() {
+        assert_eq!(DLL, "amd_fidelityfx_loader_dx12.dll");
+    }
+
     fn the_provider_is_4_1_2_or_else_the_newest_3_1() {
         assert_eq!(choose(offered(&["3.1.5", "4.1.2", "2.3.4"])), Ok((2, "4.1.2".into())));
         assert_eq!(choose(offered(&["4.1.2 (ML)", "3.1.5"])), Ok((1, "4.1.2 (ML)".into())));
