@@ -21,7 +21,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1516,21 +1516,29 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    thread_local! {
+        static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    with_source(request, &SOURCE, |source| {
+        let source = source.map_err(|hr| fail(hr, "reading the source"))?;
+        // The console's order: zlib first, then BCPack.
+        let unpack = |source: &[u8]| {
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        };
+        if bc != 0 && options & ZLIB != 0 {
+            scratch(&PACKED, request.intermediate_size as usize, |packed| {
+                let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                unpack(&packed[..n])
+            })
+        } else {
+            unpack(source)
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1630,17 +1638,43 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// A compressed request's source: borrowed from title memory, or read
+/// into a reusable buffer owned by this worker thread.
+fn with_source<R>(
+    request: &Request,
+    buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>,
+    f: impl FnOnce(Result<&[u8], HRESULT>) -> R,
+) -> R {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        // SAFETY: the title's source holds size bytes until completion.
+        return f(Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) }));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    scratch(buffer, size, |bytes| match read_into(request, bytes) {
+        Ok(()) => f(Ok(bytes)),
+        Err(hr) => f(Err(hr)),
+    })
 }
+
+/// Runs a request on a reusable per-worker buffer. Keep buffers up to 16 MiB;
+/// larger or nested borrows use a temporary allocation instead.
+fn scratch<R>(
+    buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>,
+    len: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    const SCRATCH_KEPT: usize = 16 << 20;
+    buffer.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut kept) if len <= SCRATCH_KEPT => {
+            if kept.len() < len {
+                kept.resize(len, 0);
+            }
+            f(&mut kept[..len])
+        }
+        _ => f(&mut vec![0; len]),
+    })
+}
+
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
