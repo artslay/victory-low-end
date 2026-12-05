@@ -21,9 +21,9 @@
 //! its end (run textures-d2, the first after a new translation; upstream
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -97,6 +97,24 @@ impl Pending {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+}
+
+/// Identical title pipeline states share one pending/compiled host pipeline.
+/// Weak entries allow the last released title object to release its PSO too,
+/// while overlapping duplicates still avoid duplicate queue work and builds.
+static SHARED: Mutex<Option<HashMap<String, Weak<Pending>>>> = Mutex::new(None);
+
+/// Returns the live pending pipeline with the same shader and graphics-state key.
+pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = shared.get_or_insert_with(HashMap::new);
+    if let Some(existing) = shared.get(&p.key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let key = p.key.clone();
+    let p = Arc::new(p);
+    shared.insert(key, Arc::downgrade(&p));
+    p
 }
 
 /// Pipelines not made for being on the list of those the driver's compiler
@@ -959,6 +977,13 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_pipeline_keys_share_one_live_pending_state() {
+        let first = shared(Pending::new(Vec::new(), None));
+        let second = shared(Pending::new(Vec::new(), None));
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
