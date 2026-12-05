@@ -50,10 +50,15 @@ fn check_package_files(
             file.size
         );
     }
-    for file in &check.invalid {
+    for invalid in &check.invalid {
+        let key = invalid.file.expected_texture_hash.map_or_else(String::new, |hash| {
+            format!(" (required TTD key {hash:#018x})")
+        });
         println!(
-            "invalid files  {} exists at the expected size but is unreadable or entirely zeroed",
-            shown(file.path)
+            "invalid files  {}: {}{}",
+            shown(invalid.file.path),
+            invalid.reason,
+            key
         );
     }
     if check.missing.is_empty() && check.invalid.is_empty() {
@@ -64,12 +69,17 @@ fn check_package_files(
         .iter()
         .map(|file| format!("{} is not there: without it {}", shown(file.path), file.without))
         .collect();
-    problems.extend(
-        check
-            .invalid
-            .iter()
-            .map(|file| format!("{} exists but is unreadable or entirely zeroed", shown(file.path))),
-    );
+    problems.extend(check.invalid.iter().map(|invalid| {
+        let key = invalid.file.expected_texture_hash.map_or_else(String::new, |hash| {
+            format!(" (required TTD key {hash:#018x})")
+        });
+        format!(
+            "{} is invalid: {}{}",
+            shown(invalid.file.path),
+            invalid.reason,
+            key
+        )
+    }));
     let message = format!(
         "the game's files are incomplete, damaged or from a different packaging: {}. Verify the game files or restore this file from the same package as the executable",
         problems.join("; ")
