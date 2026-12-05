@@ -241,8 +241,8 @@ const OWN_SCALE_MAX: (usize, [u8; 8]) = (
 );
 
 fn own_scale_hooks_match(actual_min: &[u8], actual_max: &[u8], scale: f32) -> bool {
-    actual_min == own_scale_code(scale)
-        && actual_max == OWN_SCALE_MAX.1
+    let expected_min = own_scale_code(scale);
+    actual_min == expected_min.as_slice() && actual_max == OWN_SCALE_MAX.1
 }
 
 /// The loader's early hooks run while mapping the image, before this module
