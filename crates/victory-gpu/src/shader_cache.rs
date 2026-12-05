@@ -553,6 +553,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         {
             let (emulated, lowered, still_wave64, fast, full) =
                 victory_shader::emit::wave32_mesh_stats();
+            let host = victory_shader::emit::host_settings();
             tracing::info!(
                 hash = %&hash[..16],
                 translation_us = started.elapsed().as_micros() as u64,
@@ -562,6 +563,9 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
                 max_vertices = emu.max_vertices,
                 max_primitives = emu.max_primitives,
                 group_stride_bytes = emu.group_stride_bytes,
+                host_wave_min = host[1],
+                host_wave_max = host[0],
+                wave32_stats_applicable = host[0] == 32,
                 wave32_emulated = emulated,
                 wave32_lowered = lowered,
                 wave32_still_64 = still_wave64,
