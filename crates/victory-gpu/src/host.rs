@@ -4786,7 +4786,7 @@ fn late_helper() {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
             helping.next("helper: looking at what queues hold");
-            crate::queue::release_held(false);
+            crate::queue::release_held(false, crate::queue::Releaser::Helper);
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -4809,7 +4809,7 @@ fn late_helper() {
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
         land();
-        crate::queue::release_held(false);
+        crate::queue::release_held(false, crate::queue::Releaser::Helper);
     }
 }
 
