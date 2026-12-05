@@ -257,6 +257,48 @@ impl Detached {
     }
 }
 
+/// Reusable completed draw states. Their GPU references and descriptor ranges
+/// are cleared before insertion; only bounded CPU container capacity survives.
+#[cfg(windows)]
+static SPARE_STATES: std::sync::Mutex<(Vec<crate::draw::State>, usize)> =
+    std::sync::Mutex::new((Vec::new(), 0));
+#[cfg(windows)]
+const STATE_POOL_MAX: (usize, usize) = (128, 64 << 20);
+
+/// Takes a cleared draw state, if one is available.
+#[cfg(windows)]
+fn spare_state() -> crate::draw::State {
+    if !crate::draw::state_pool_on() {
+        return crate::draw::State::default();
+    }
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = spare.0.pop() {
+        spare.1 = spare.1.saturating_sub(state.pool_bytes());
+        state
+    } else {
+        crate::draw::State::default()
+    }
+}
+
+/// Returns a completed state to the bounded pool. Oversized states are dropped
+/// so a single unusual frame cannot pin unbounded system RAM.
+#[cfg(windows)]
+fn give_state(mut state: crate::draw::State) {
+    if !crate::draw::state_pool_on() {
+        return;
+    }
+    state.clear_for_pool();
+    let bytes = state.pool_bytes();
+    if bytes == 0 || bytes > STATE_POOL_MAX.1 {
+        return;
+    }
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.0.len() < STATE_POOL_MAX.0 && spare.1.saturating_add(bytes) <= STATE_POOL_MAX.1 {
+        spare.1 += bytes;
+        spare.0.push(state);
+    }
+}
+
 /// A host list that has run and waits to be used again, the bytes of
 /// upload memory it keeps, and whether it was closed after its reset
 /// (`crate::host::off_line`).
@@ -358,7 +400,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
-        drop(_state);
+        give_state(_state);
         drop(_uploads);
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
@@ -534,7 +576,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let spare = spare_state();
+        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -544,7 +587,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _state: spare_state(),
                     },
                 )
             })
@@ -618,8 +661,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            let spare = spare_state();
             let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::replace(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()), spare);
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -743,8 +787,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         }),
         #[cfg(windows)]
         state: {
-            let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
+            let mut state = spare_state();
+            state.reset(pipeline);
             std::sync::Mutex::new(state)
         },
         #[cfg(windows)]
