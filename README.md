@@ -67,13 +67,24 @@ cargo build --release --locked -p victory
 scripts\play-low-end.cmd "C:\path\to\your\game.exe"
 ```
 
-Put these in `target\release` before the first run; none is in this repository:
+Put `D3D12\D3D12Core.dll` from Microsoft.Direct3D.D3D12 **1.619.x** in
+`target\release\D3D12`; without it every Direct3D 12 call fails. Back up your saves first.
 
-- `D3D12\D3D12Core.dll`, from the NuGet package Microsoft.Direct3D.D3D12 **1.619.x**. Without it every Direct3D 12 call fails.
-- `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`, from AMD's FidelityFX SDK. Without
-  the first, set `VICTORY_FSR_PC=0` in the script.
+### VIctory Launcher
 
-The log is `target\release\run.err.log`. Back up your saves first.
+The launcher has two independent graphics switches:
+
+- **Непрямое освещение**: enables the indirect-light estimate (`VICTORY_AMBIENT=1`). It is off when the checkbox is clear.
+- **AMD FSR (host bridge)**: available on the Series S profile. Select the folder containing both
+  `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`, then tick the checkbox.
+  The host bridge selects FSR 4.1.2 when offered by the adapter, otherwise the newest FSR 3.1 provider.
+  With the checkbox clear, Series S uses the title's own temporal upscaler.
+
+The AMD FidelityFX DLLs are supplied separately with the official SDK; none is bundled here.
+The optional frame-generation provider `amd_fidelityfx_framegeneration_dx12.dll` is only needed
+for the separate FidelityFX frame-generation feature.
+
+The log is under `%LOCALAPPDATA%\VIctory\logs`.
 
 ### Mouse, keyboard and controller
 
@@ -93,7 +104,7 @@ The log is `target\release\run.err.log`. Back up your saves first.
   spinning. With `VICTORY_TITLE_PRIORITY_MAX=0` there were none in three sessions (17, 17 and 22 minutes).
 - Trees and small objects pop in: 8 GB fills up and textures queue for seconds.
 - Memory use grows: about 22 GB of RAM in the measured sessions. 16 GB PCs are untested.
-- Ray tracing is off; indirect light is an estimate.
+- Ray tracing is off. The indirect-light estimate is optional and is enabled from the launcher's **Непрямое освещение** checkbox.
 
 ## Credits
 
