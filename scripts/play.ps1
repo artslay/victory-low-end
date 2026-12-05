@@ -25,6 +25,9 @@ $settings = @{
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '0'
     VICTORY_SHOW_AFTER = '1'; VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    # Continue only the exact, register- and instruction-checked TTD INT3 at +0x3e42541.
+    # Disable with -More @{VICTORY_SKIP_TITLE_ASSERTS='0'}.
+    VICTORY_SKIP_TITLE_ASSERTS = '1'
     # The title's buffer of constants as a copy in the card's memory (the faster way on NVIDIA).
     VICTORY_PORT_CONSTANTS = '0'
     # The stand-in for the ray-traced indirect light: a faint constant inside rooms, raised where a
