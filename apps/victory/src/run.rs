@@ -266,8 +266,16 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
-        // Output size changes are guarded by exact title-byte signatures; mismatched builds are left untouched.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // Output-size patches may be skipped on an unknown title build. A requested render-scale patch is different:
+        // never continue into title code if its exact instruction signature did not match.
+        let render_scale_patch_failed = unsafe {
+            victory_loader::resolution::apply_asked(image.base(), size)
+        };
+        if render_scale_patch_failed {
+            anyhow::bail!(
+                "VICTORY_RENDER_SCALE was requested, but the native upscaler instruction at title+0x28f1e78 did not match this game build; the scale was not changed. The title was not started. Use the default 67% scale until this build is supported."
+            );
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
