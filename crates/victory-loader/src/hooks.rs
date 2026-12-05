@@ -114,10 +114,12 @@ fn known_own_scale_min(instruction: &[u8]) -> Option<f32> {
         return None;
     }
     let current: [u8; 4] = instruction[6..10].try_into().ok()?;
-    match current {
-        [0xAB, 0xAA, 0x2A, 0x3F] => Some(2.0 / 3.0),
-        [0x00, 0x00, 0x80, 0x3F] => Some(1.0),
-        _ => None,
+    if current == OWN_SCALE_MIN_DEFAULTS[0] {
+        Some(2.0 / 3.0)
+    } else if current == OWN_SCALE_MIN_DEFAULTS[1] {
+        Some(1.0)
+    } else {
+        None
     }
 }
 
@@ -136,7 +138,7 @@ unsafe fn apply_own_scale_min(base: usize, scale: f32) -> bool {
         return false;
     };
     let requested = scale.to_le_bytes();
-    if instruction[6..10] == requested {
+    if instruction[6..10] == requested[..] {
         tracing::info!(
             scale,
             "own upscaler minimum already has the requested scale"
