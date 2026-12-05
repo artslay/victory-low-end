@@ -23,6 +23,52 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+#[cfg(any(windows, test))]
+const SKIP_FILE_CHECK_ENV: &str = "VICTORY_SKIP_FILE_CHECK";
+
+/// Checks package files known to be required by this exact executable.
+/// A missing file stops execution before title code can fail at an opaque
+/// INT3; a size mismatch is reported but left to the title/package variant.
+#[cfg(any(windows, test))]
+fn check_package_files(
+    build: &'static victory_game::KnownBuild,
+    dir: &Path,
+    execute: bool,
+    skip: Option<&str>,
+) -> Result<()> {
+    let check = victory_game::check_package(build, dir);
+    let shown = |path: &str| {
+        path.split('/')
+            .fold(dir.to_path_buf(), |p, part| p.join(part))
+            .display()
+            .to_string()
+    };
+    for (file, size) in &check.other_size {
+        println!(
+            "package files  {} is {size} bytes, not {} as in a known working copy: if the title stops while loading, check this file",
+            shown(file.path),
+            file.size
+        );
+    }
+    if check.missing.is_empty() {
+        return Ok(());
+    }
+    let missing: Vec<String> = check
+        .missing
+        .iter()
+        .map(|file| format!("{} is not there: without it {}", shown(file.path), file.without))
+        .collect();
+    let message = format!(
+        "the game's files are incomplete or from a different packaging: {}. Verify the game files or restore this file from the same package as the executable",
+        missing.join("; ")
+    );
+    println!("missing files  {message}");
+    if execute && skip != Some("1") {
+        anyhow::bail!("{message} ({SKIP_FILE_CHECK_ENV}=1 explicitly bypasses this check)");
+    }
+    Ok(())
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -56,9 +102,19 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
+    let known_build = victory_game::identify(&hash);
+    match known_build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
+    }
+    if let Some(build) = known_build {
+        let skip = std::env::var(SKIP_FILE_CHECK_ENV).ok();
+        check_package_files(
+            build,
+            exe.parent().unwrap_or(Path::new(".")),
+            execute,
+            skip.as_deref(),
+        )?;
     }
 
     let images = cfg.cache_subdir("images")?;
@@ -555,6 +611,34 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod package_file_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn missing_required_files_stop_execution_unless_explicitly_skipped() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "victory-run-package-check-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let build = &victory_game::KNOWN_BUILDS[0];
+
+        let error = check_package_files(build, &dir, true, None).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("ttdb_graphics.ttpf"), "{message}");
+        assert!(message.contains(SKIP_FILE_CHECK_ENV), "{message}");
+        assert!(check_package_files(build, &dir, true, Some("1")).is_ok());
+        assert!(check_package_files(build, &dir, false, None).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
