@@ -302,11 +302,15 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
+/// Returns true when a requested native render-scale patch could not be
+/// applied. The caller must stop before executing the title in that case:
+/// running with a requested scale that was silently left unapplied is unsafe.
+///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize) -> bool {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
@@ -314,7 +318,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
-    if let Some(s) = asked_render_scale() {
+    let render_scale_requested = asked_render_scale();
+    if let Some(s) = render_scale_requested {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
     if let Some(s) = asked_ffx_scale() {
@@ -323,19 +328,63 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
+
+    let mut render_scale_failed = false;
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
         let offset = format!("{:#x}", site.at);
         match done {
-            Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
-            Patched::Differs => tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the title's bytes there are not the ones expected (another build?)"),
-            Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
+            Patched::Done => {
+                tracing::info!(site = %offset, what = site.what, value, "resolution: patched");
+            }
+            Patched::Differs => {
+                if std::ptr::eq(site, &OWN_SCALE) {
+                    render_scale_failed = true;
+                    // write() returned Differs only after confirming that the
+                    // complete range lies inside the mapped image.
+                    // SAFETY: the image remains mapped and the range was checked.
+                    let actual = unsafe {
+                        std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len())
+                    };
+                    let expected_hex = site.bytes.iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let actual_hex = actual.iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    tracing::warn!(
+                        site = %offset,
+                        what = site.what,
+                        expected = %expected_hex,
+                        actual = %actual_hex,
+                        "resolution: render-scale signature mismatch"
+                    );
+                    println!(
+                        "resolution: render-scale signature mismatch at title+{offset}: expected [{expected_hex}], actual [{actual_hex}]"
+                    );
+                } else {
+                    tracing::warn!(
+                        site = %offset,
+                        what = site.what,
+                        "resolution: not patched, the title's bytes there are not the ones expected (another build?)"
+                    );
+                }
+            }
+            Patched::Failed(why) => {
+                if std::ptr::eq(site, &OWN_SCALE) {
+                    render_scale_failed = true;
+                }
+                tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched");
+            }
         }
         println!("resolution: {} ({value}) at title+{offset}: {done:?}", site.what);
     }
-}
 
+    render_scale_requested.is_some() && render_scale_failed
+}
 #[cfg(test)]
 mod tests {
     use super::*;
