@@ -465,7 +465,7 @@ mod app {
         add_combo(state.framegen_combo, "Same-card 2x (RX 5700 XT)");
         add_combo(state.framegen_combo, "Same-card 3x (RX 5700 XT)");
         unsafe { SendMessageW(state.framegen_combo, CB_SETCURSEL, 0, 0); }
-        state.skip_movies_check = control(state, ID_SKIP_MOVIES, "BUTTON", "Пропуск заставок и вступительных роликов (Bink)", BS_AUTOCHECKBOX, 0);
+        state.skip_movies_check = control(state, ID_SKIP_MOVIES, "BUTTON", "Пропустить первый вступительный ролик (Bink)", BS_AUTOCHECKBOX, 0);
         unsafe { SendMessageW(state.skip_movies_check, BM_SETCHECK, BST_UNCHECKED as usize, 0); }
         state.precompile_button = control(state, ID_PRECOMPILE, "BUTTON", "Компиляция шейдеров", 0, 0);
         state.launch_button = control(state, ID_LAUNCH, "BUTTON", "Запустить игру", 0, 0);
@@ -796,7 +796,7 @@ mod app {
         } == BST_CHECKED as isize;
         if skip_movies {
             // The runtime wraps BinkWait/BinkNextFrame for non-looping movies.
-            command.env("VICTORY_SKIP_MOVIES", "1");
+            command.env("VICTORY_SKIP_MOVIES", "first");
         }
 
         match command.spawn() {
@@ -817,7 +817,7 @@ mod app {
                     _ => "Frame Generation: выключена.",
                 });
                 append_log(state, if skip_movies {
-                    "Пропуск Bink-видео включён: пропускаются нелупящиеся ролики."
+                    "Пропуск Bink-видео включён: будет пропущен первый нелупящийся ролик."
                 } else {
                     "Пропуск Bink-видео выключен."
                 });
