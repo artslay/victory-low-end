@@ -84,7 +84,8 @@ The AMD FidelityFX DLLs are supplied separately with the official SDK; none is b
 The optional frame-generation provider `amd_fidelityfx_framegeneration_dx12.dll` is only needed
 for the separate FidelityFX frame-generation feature.
 
-The log is under `%LOCALAPPDATA%\VIctory\logs`.
+With VIctory Launcher, logs are under `%LOCALAPPDATA%\VIctory\logs`.
+With `scripts\play-low-end.cmd`, the log remains `target\release\run.err.log`.
 
 ### Mouse, keyboard and controller
 
