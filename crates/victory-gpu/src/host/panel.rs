@@ -1233,7 +1233,7 @@ impl LoadingBanner {
         if !banner_enabled() || self.failed {
             return;
         }
-        // Read the current PSO batch: completed, total and still pending.
+        // Read cumulative PSO compilation progress since process start.
         let (made, total, pending) = crate::pipeline::progress();
         let now = Instant::now();
         let transition = self.state.update(now, pending);
