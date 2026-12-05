@@ -778,9 +778,18 @@ mod app {
         if console == "series-s" {
             command.env("VICTORY_UPSCALER", "6");
         }
-        // Same-card frame generation is exposed only when the runtime backend is present.
-        // Until then the launcher keeps it disabled rather than setting a no-op env flag.
-        let _ = framegen_mode;
+        // Same-card interpolation is opt-in. The native render path remains unchanged.
+        match framegen_mode {
+            1 => {
+                command.env("VICTORY_IGPU_FG", "2")
+                    .env("VICTORY_IGPU_FG_DEVICE", "same");
+            }
+            2 => {
+                command.env("VICTORY_IGPU_FG", "3")
+                    .env("VICTORY_IGPU_FG_DEVICE", "same");
+            }
+            _ => {}
+        }
         if unsafe { SendMessageW(state.skip_title_logo_check, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize {
             command.env("VICTORY_SKIP_TITLE_LOGO", "1");
         }
@@ -797,7 +806,11 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
-                append_log(state, "Frame Generation: пока отключена — same-card backend ещё не подключён к runtime.");
+                append_log(state, match framegen_mode {
+                    1 => "Frame Generation: same-card 2x; отображаемые кадры интерполируются, simulation FPS не меняется.",
+                    2 => "Frame Generation: same-card 3x; отображаемые кадры интерполируются, simulation FPS не меняется.",
+                    _ => "Frame Generation: выключена.",
+                });
                 append_log(state, if unsafe { SendMessageW(state.skip_title_logo_check, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize {
                     "Логотип окна: отключён."
                 } else {
