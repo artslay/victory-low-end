@@ -4556,8 +4556,7 @@ impl HostHeap {
                     flash_diag::note(flash_diag::Event::NullEvicted);
                 }
                 let wanted = null_kind_for(&view);
-                let already_null = crate::perf_flags::opt_view_mirror()
-                    && shown == 0
+                let already_null = shown == 0
                     && wanted != NULL_KIND_OTHER
                     && self.null_kind.get(index as usize).is_some_and(|kind| {
                         kind.load(std::sync::atomic::Ordering::Relaxed) == wanted
