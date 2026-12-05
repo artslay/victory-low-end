@@ -27,8 +27,8 @@ pub struct RequiredFile {
     pub without: &'static str,
 }
 
-/// What is wrong with a package's required files: those not there, and
-/// those whose size differs from a known working copy.
+/// What is wrong with a package's required files: those not there, unreadable
+/// or entirely zeroed, and those whose size differs from a known working copy.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PackageCheck {
     pub missing: Vec<&'static RequiredFile>,
