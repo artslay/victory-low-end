@@ -149,7 +149,7 @@ pub fn run(
         let dir = std::env::var_os("VICTORY_FIDELITYFX_DIR")
             .map(std::path::PathBuf::from)
             .context(
-                "VICTORY_FSR_PC=1 needs VICTORY_FIDELITYFX_DIR (the folder with amd_fidelityfx_upscaler_dx12.dll)",
+                "VICTORY_FSR_PC=1 needs VICTORY_FIDELITYFX_DIR (the folder with amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_upscaler_dx12.dll)",
             )?;
         victory_hle::modules::fidelityfx::use_host_dir(&dir)
             .map_err(anyhow::Error::msg)
