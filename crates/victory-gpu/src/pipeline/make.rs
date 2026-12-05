@@ -602,7 +602,6 @@ pub(crate) fn progress() -> (u64, u64, u64) {
     )
 }
 
-#[cfg(test)]
 fn progress_values(finished: u64, batch_from: u64, pending: u64) -> (u64, u64, u64) {
     let made = finished.saturating_sub(batch_from);
     (made, made.saturating_add(pending), pending)
