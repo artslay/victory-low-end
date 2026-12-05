@@ -654,6 +654,35 @@ mod package_file_tests {
     }
 }
 
+    #[test]
+    fn right_sized_zeroed_required_files_stop_execution() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-run-package-zeroed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let build = &victory_game::KNOWN_BUILDS[0];
+        let required = &build.required_files[0];
+        let path = required
+            .path
+            .split('/')
+            .fold(dir.clone(), |p, part| p.join(part));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(required.size)
+            .unwrap();
+
+        let error = check_package_files(build, &dir, true, None).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("ttdb_graphics.ttpf"), "{message}");
+        assert!(message.contains("zeroed"), "{message}");
+        assert!(check_package_files(build, &dir, true, Some("1")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
