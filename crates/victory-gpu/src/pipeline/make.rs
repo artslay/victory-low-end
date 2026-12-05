@@ -553,15 +553,34 @@ fn screens_first() -> bool {
 static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipeline jobs completed or rejected since process start.
 static FINISHED: AtomicU64 = AtomicU64::new(0);
-/// Unique PSO jobs queued since process start; the progress denominator never
-/// resets when the worker queue briefly becomes empty.
-static TOTAL: AtomicU64 = AtomicU64::new(0);
+/// FINISHED when the current non-empty queue burst began.
+static BATCH_FROM: AtomicU64 = AtomicU64::new(0);
+/// Serializes only the empty -> non-empty transition, not every queued PSO.
+static PROGRESS_LOCK: Mutex<()> = Mutex::new(());
 
-/// Accounts for one newly queued pipeline. Returns the current queue depth
-/// for the existing peak/back-pressure diagnostics.
+/// Accounts for one newly queued pipeline. A new progress batch begins only
+/// when the queue was empty; compare-exchange handles a worker finishing the
+/// previous batch at the same time without adding a mutex to the normal path.
 fn begin_progress_item() -> u64 {
-    TOTAL.fetch_add(1, Ordering::Relaxed);
-    WAITING.fetch_add(1, Ordering::Relaxed) + 1
+    loop {
+        let pending = WAITING.load(Ordering::Relaxed);
+        if pending == 0 {
+            let _progress = PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if WAITING.load(Ordering::Relaxed) != 0 {
+                continue;
+            }
+            BATCH_FROM.store(FINISHED.load(Ordering::Relaxed), Ordering::Relaxed);
+            return WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        if let Ok(next) = WAITING.compare_exchange_weak(
+            pending,
+            pending + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            return next + 1;
+        }
+    }
 }
 
 /// Marks one job finished, including a compiler failure that has been
@@ -571,13 +590,22 @@ fn finish_progress_item() -> u64 {
     WAITING.fetch_sub(1, Ordering::Relaxed) - 1
 }
 
-/// (made, total, pending) since process start. This is a lock-free snapshot
-/// used by the in-game pipeline progress overlay.
+/// The actual queue's current batch: completed, total in this batch, pending.
+/// This matches LARP's made / (made + waiting) semantics; an empty queue is
+/// the boundary between batches.
 pub(crate) fn progress() -> (u64, u64, u64) {
     let pending = WAITING.load(Ordering::Relaxed);
-    let total = TOTAL.load(Ordering::Relaxed);
-    let made = FINISHED.load(Ordering::Relaxed).min(total);
-    (made, total, pending)
+    progress_values(
+        FINISHED.load(Ordering::Relaxed),
+        BATCH_FROM.load(Ordering::Relaxed),
+        pending,
+    )
+}
+
+#[cfg(test)]
+fn progress_values(finished: u64, batch_from: u64, pending: u64) -> (u64, u64, u64) {
+    let made = finished.saturating_sub(batch_from);
+    (made, made.saturating_add(pending), pending)
 }
 
 /// Pipelines queued and not made yet (for existing wait and diagnostics paths).
@@ -965,6 +993,14 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_counts_only_the_current_non_empty_queue_batch() {
+        assert_eq!(progress_values(51_455, 0, 9_164), (51_455, 60_619, 9_164));
+        // Once the queue drains, the next batch starts from the new finished count.
+        assert_eq!(progress_values(51_455, 51_455, 0), (0, 0, 0));
+        assert_eq!(progress_values(51_462, 51_455, 3), (7, 10, 3));
+    }
 
     #[test]
     fn identical_pipeline_keys_share_one_live_pending_state() {
