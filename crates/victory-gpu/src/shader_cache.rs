@@ -532,13 +532,45 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// Whether to profile actual (cache-miss) shader translations that take the SM 6.6 mesh
+/// emulation path.
+fn sm66_profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SM66_PROFILE").is_some_and(|v| v == "1"))
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let profile = sm66_profile_on();
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
+        let started = profile.then(std::time::Instant::now);
+        let _span = crate::timeline::span("shader: translate a cache-miss container");
+        let result = victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c));
+        if let (Some(started), Ok(shader)) = (started, &result)
+            && let Some(emu) = &shader.mesh_emulation
+        {
+            let (emulated, lowered, still_wave64, fast, full) =
+                victory_shader::emit::wave32_mesh_stats();
+            tracing::info!(
+                hash = %&hash[..16],
+                translation_us = started.elapsed().as_micros() as u64,
+                container_bytes = c.len(),
+                compute_dxil_bytes = shader.dxil.len(),
+                pass_through_vs_dxil_bytes = emu.vs_dxil.len(),
+                max_vertices = emu.max_vertices,
+                max_primitives = emu.max_primitives,
+                group_stride_bytes = emu.group_stride_bytes,
+                wave32_emulated = emulated,
+                wave32_lowered = lowered,
+                wave32_still_64 = still_wave64,
+                wave32_fast = fast,
+                wave32_full = full,
+                "SM6.6 mesh-emulation translation profile"
+            );
+        }
+        result.map_err(|e| e.to_string())
     };
     match CACHE.get() {
         Some(cache) => cached_with_pack(cache, PACK.get(), &key_for(container), SOURCE, container, translate, refresh_in_runs()),
