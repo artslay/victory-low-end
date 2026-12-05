@@ -147,6 +147,70 @@ const FATAL: [i32; 6] = [
     EXCEPTION_BREAKPOINT,
 ];
 
+// This exact breakpoint is reported for the supported 930.048.020 title
+// (victory-image-b99f876b74d4a77f.dll+0x3e42541). Other forks have seen it
+// after the title screen, but its underlying check is not understood.
+// Continue only when explicitly enabled and the byte after INT3 is code,
+// not INT3 padding. Adapted conservatively from HUAXIANs/VIctory-RTX's
+// DARNER_SKIP_TITLE_ASSERTS implementation (GPL-3.0).
+const KNOWN_TITLE_BREAKPOINT: &str =
+    "victory-image-b99f876b74d4a77f.dll+0x3e42541";
+
+fn known_title_breakpoint(site: &str, bytes: [u8; 2]) -> bool {
+    site == KNOWN_TITLE_BREAKPOINT && bytes[0] == 0xcc && bytes[1] != 0xcc
+}
+
+fn read_instruction_prefix(at: usize, bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: ReadProcessMemory validates the source range in this process.
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            at as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut read,
+        ) != 0
+            && read == bytes.len()
+    }
+}
+
+/// The title's +0x3e42541 check may continue after its INT3, as a debugger
+/// would. This is narrowly gated to that exact image+RVA and is opt-in.
+unsafe fn skip_known_title_breakpoint(info: *mut EXCEPTION_POINTERS) -> bool {
+    if !std::env::var_os("VICTORY_SKIP_TITLE_ASSERTS").is_some_and(|v| v == "1") {
+        return false;
+    }
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let mut bytes = [0u8; 2];
+    if !read_instruction_prefix(at, &mut bytes) {
+        return false;
+    }
+    let Some(site) = module_of(at) else {
+        return false;
+    };
+    if !known_title_breakpoint(&site, bytes) {
+        return false;
+    }
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        tracing::warn!(
+            site,
+            next_byte = format_args!("{:#04x}", bytes[1]),
+            "stepping over the known title breakpoint (VICTORY_SKIP_TITLE_ASSERTS=1); the failed check may still surface later"
+        );
+    });
+    context.Rip = at as u64 + 1;
+    true
+}
+
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
 /// line at `rax` (see [`clzero`] for the loops around it);
@@ -493,6 +557,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: the handler received the system's exception pointers.
+    if unsafe { skip_known_title_breakpoint(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
@@ -591,6 +659,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
         // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
         format!(" (code {})", unsafe { instruction_bytes(at) })
+    } else if code == EXCEPTION_BREAKPOINT {
+        // SAFETY: the CPU fetched the INT3 at `at`.
+        format!(" (breakpoint bytes {})", unsafe { instruction_bytes(at) })
     } else {
         String::new()
     };
@@ -1445,6 +1516,26 @@ mod tests {
             emulate_as(EXCEPTION_ACCESS_VIOLATION, &clzero, 0, &mut xmm),
             None
         );
+    }
+
+    #[test]
+    fn only_the_known_title_int3_with_following_code_is_resumable() {
+        assert!(known_title_breakpoint(
+            KNOWN_TITLE_BREAKPOINT,
+            [0xcc, 0xe9], // int3 followed by a branch
+        ));
+        assert!(!known_title_breakpoint(
+            KNOWN_TITLE_BREAKPOINT,
+            [0xcc, 0xcc], // function padding
+        ));
+        assert!(!known_title_breakpoint(
+            "victory-image-other.dll+0x3e42541",
+            [0xcc, 0xe9],
+        ));
+        assert!(!known_title_breakpoint(
+            KNOWN_TITLE_BREAKPOINT,
+            [0x90, 0xe9],
+        ));
     }
 
     #[test]
