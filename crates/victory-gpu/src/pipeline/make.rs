@@ -312,7 +312,7 @@ fn lost(slot: usize) {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if finish_progress_item() == 0 {
         drained();
     }
     if !spawn_worker(screens_only) {
@@ -531,10 +531,42 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
-/// Pipelines queued and not made yet.
+/// Pipelines queued and not made yet (queued + currently compiling).
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Pipeline jobs completed or rejected since process start.
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+/// FINISHED at the beginning of the current non-empty batch.
+static BATCH_FROM: AtomicU64 = AtomicU64::new(0);
+/// Serializes a new batch's baseline and first WAITING increment.
+static PROGRESS_LOCK: Mutex<()> = Mutex::new(());
 
-/// Pipelines queued and not made yet (for the frame line).
+/// Accounts for one newly queued pipeline. A batch starts when the queue
+/// goes from empty to non-empty; subsequent jobs join that same batch.
+fn begin_progress_item() -> u64 {
+    let _progress = PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if WAITING.load(Ordering::Relaxed) == 0 {
+        BATCH_FROM.store(FINISHED.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    WAITING.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Marks one job finished, including a compiler failure that has been
+/// quarantined. FINISHED is advanced before WAITING reaches zero so a new
+/// batch cannot inherit the previous batch's completed count.
+fn finish_progress_item() -> u64 {
+    FINISHED.fetch_add(1, Ordering::Relaxed);
+    WAITING.fetch_sub(1, Ordering::Relaxed) - 1
+}
+
+/// (made, total, pending) for the current queue batch. This is a
+/// lock-free snapshot used by the in-game pipeline progress overlay.
+pub(crate) fn progress() -> (u64, u64, u64) {
+    let pending = WAITING.load(Ordering::Relaxed);
+    let made = FINISHED.load(Ordering::Relaxed).saturating_sub(BATCH_FROM.load(Ordering::Relaxed));
+    (made, made.saturating_add(pending), pending)
+}
+
+/// Pipelines queued and not made yet (for existing wait and diagnostics paths).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
@@ -778,14 +810,21 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            let count = begin_progress_item();
+            PEAK.fetch_max(count, Ordering::Relaxed);
             p.make();
+            if finish_progress_item() == 0 {
+                drained();
+            } else {
+                super::library::save(false);
+            }
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            PEAK.fetch_max(begin_progress_item(), Ordering::Relaxed);
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -876,7 +915,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                     queue.slow_now -= 1;
                     AVAILABLE.notify_all();
                 }
-                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                if finish_progress_item() == 0 {
                     drained();
                 } else {
                     super::library::save(false);
