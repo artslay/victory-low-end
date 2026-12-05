@@ -1035,6 +1035,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The standing asking already covers this submission. Check its atomic
+    // identity before allocating and sorting the temporary page ranges.
+    if STANDING.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -1274,6 +1279,14 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    // Mirror LARP's KEPT fast path with the existing atomic standing ID:
+    // a nonzero ID proves the submission-wide asking is still active.
+    if STANDING.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: nothing to change is seen shared.
     if port_journal() {
         let j = journal();
