@@ -500,7 +500,7 @@ pub(crate) fn making() -> u64 {
 }
 
 /// Runtime host-pipeline progress for the in-game overlay:
-/// (made since process start, total queued since process start, still pending).
+/// (made in the current non-empty queue batch, total in that batch, pending).
 #[cfg(windows)]
 pub(crate) fn progress() -> (u64, u64, u64) {
     make::progress()
