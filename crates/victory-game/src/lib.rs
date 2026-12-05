@@ -337,7 +337,9 @@ mod tests {
 
         let check = check_package(build, &dir);
         assert!(check.missing.is_empty());
-        assert_eq!(check.invalid, [&build.required_files[0]]);
+        assert_eq!(check.invalid.len(), 1);
+        assert_eq!(check.invalid[0].file, &build.required_files[0]);
+        assert_eq!(check.invalid[0].reason, "unreadable or entirely zeroed");
         assert!(check.other_size.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
