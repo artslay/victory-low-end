@@ -8,7 +8,9 @@
 //! - `VICTORY_UPSCALER=<kind>` (decimal; 7 is AMD FidelityFX) makes the
 //!   title's upscaler picker return `kind`. On Series X it picks the title's
 //!   own upscaler.
-//! - `VICTORY_FFX_SCALE=<scale>` sets the render scale of that path (0.5:
+//! - `VICTORY_FSR_SCALE=<scale>` sets the host FSR render scale;
+//!   `VICTORY_FFX_SCALE` remains a compatibility alias for manual launches.
+//!   The Series S profile's default is about two thirds of the output.
 //!   1080p for a 4K output, 0.6667: 1440p). On Series X it is 1.0, so with
 //!   FidelityFX forced on the title renders at full output size, more than
 //!   its memory plan allows.
@@ -90,8 +92,8 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
             }
         }
         (Some(_), Some(_)) => {
-            eprintln!(
-                "VIctory: neither FidelityFX patch applied: VICTORY_UPSCALER and the FSR render-scale setting go together"
+            bail!(
+                "the requested host FSR mode could not be applied: the FSR scale and upscaler picker signatures must both match this game build; neither patch was applied"
             );
         }
     }
