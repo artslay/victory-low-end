@@ -211,11 +211,8 @@ fn wide(path: *const u16) -> Wide {
 /// can be compared with the host file opens. Other paths stay debug-only.
 fn trace(path: &[u16], host: Option<&[u16]>) {
     let path_text = String::from_utf16_lossy(path);
-    let is_ttd = {
-        let lower = path_text.to_ascii_lowercase();
-        lower.contains("\\ttdb\\") || lower.ends_with(".ttpf")
-    };
-    if is_ttd {
+    let lower = path_text.to_ascii_lowercase();
+    if lower.contains("\\ttdb\\") || lower.ends_with(".ttpf") {
         tracing::info!(
             path = %path_text,
             host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
