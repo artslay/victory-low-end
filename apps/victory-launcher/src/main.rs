@@ -753,7 +753,10 @@ mod app {
             .env("VICTORY_COMPILER_GUARD", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
             .env("VICTORY_OUTPUT", &display_mode)
-            .env("VICTORY_WINDOW_MAX", &display_mode);
+            .env("VICTORY_WINDOW_MAX", &display_mode)
+            // The one known title INT3 at +0x3e42541 is continued only if the
+            // following byte is executable code (not INT3 padding).
+            .env("VICTORY_SKIP_TITLE_ASSERTS", "1");
         // Series S defaults to the title's FidelityFX (upscaler kind 7),
         // whose console-native passes are not supported by this host path.
         // Kind 6 keeps the title's own upscaler and avoids entering FSR4.
@@ -773,6 +776,7 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение окна/композиции: {display_mode}"));
+                append_log(state, "Title breakpoint workaround: enabled only for the known +0x3e42541 INT3 with a valid continuation byte.");
                 append_log(state, if console == "series-s" {
                     "Апскейлер: запрошен native title path (VICTORY_UPSCALER=6); результат патча см. в stderr."
                 } else {
