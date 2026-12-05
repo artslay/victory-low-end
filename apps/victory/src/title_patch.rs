@@ -1,8 +1,8 @@
-//! Debugging aids that patch the title's code before it runs (ported from
-//! Belobug/VIctory-Belobug-AMD#118, without its host FidelityFX bridge).
-//! On Series S the picker chooses FidelityFX, whose passes are native AMD
-//! code with no DXIL and are dropped here (the world is black):
-//! `VICTORY_UPSCALER=6` keeps the title's own upscaler there.
+//! Title hooks applied before the game starts. On Series S the title's
+//! picker can be redirected to the host FidelityFX bridge in
+//! `victory-hle::modules::fidelityfx` (`VICTORY_FSR_PC=1`); without that
+//! bridge, its native console FidelityFX passes cannot run on the PC host
+//! backend and the title's own temporal upscaler must be selected.
 //!
 //!
 //! - `VICTORY_UPSCALER=<kind>` (decimal; 7 is AMD FidelityFX) makes the
@@ -52,8 +52,16 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
         "<kind> (decimal, 7 for FidelityFX)",
         |s| s.parse::<u32>().ok(),
     );
-    let scale = requested("VICTORY_FFX_SCALE", "<scale in (0, 1]>", |s| {
-        s.parse::<f32>().ok().filter(|s| *s > 0.0 && *s <= 1.0)
+    // The launcher uses a distinct name so the legacy fixed-offset
+    // resolution pass cannot patch this site before our signature scan.
+    // Keep VICTORY_FFX_SCALE as a compatibility alias for manual launches.
+    let scale_name = if std::env::var_os("VICTORY_FSR_SCALE").is_some() {
+        "VICTORY_FSR_SCALE"
+    } else {
+        "VICTORY_FFX_SCALE"
+    };
+    let scale = requested(scale_name, "<scale in (0, 1]>", |s| {
+        s.parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0)
     });
     // Everything asked for is found before anything is written.
     let picker = kind.map(|kind| kind.and_then(|kind| picker_patch(image, kind)));
@@ -70,7 +78,7 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
                 && picker.write(image)?
             {
                 eprintln!(
-                    "VIctory: without VICTORY_FFX_SCALE, Series X renders FidelityFX at full output size"
+                    "VIctory: without a render-scale setting, Series X renders FidelityFX at full output size"
                 );
             }
         }
@@ -83,7 +91,7 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
         }
         (Some(_), Some(_)) => {
             eprintln!(
-                "VIctory: neither FidelityFX patch applied: VICTORY_UPSCALER and VICTORY_FFX_SCALE go together"
+                "VIctory: neither FidelityFX patch applied: VICTORY_UPSCALER and the FSR render-scale setting go together"
             );
         }
     }
