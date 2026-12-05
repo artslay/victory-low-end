@@ -7980,3 +7980,38 @@ impl Drop for DescCopyBatch {
         self.flush();
     }
 }
+
+#[cfg(test)]
+mod null_kind_tests {
+    use super::{NULL_KIND_BUF_SRV, NULL_KIND_BUF_UAV, NULL_KIND_CBV, NULL_KIND_OTHER, View, null_kind_for};
+
+    #[test]
+    fn only_reuses_identical_typed_null_descriptors() {
+        assert_eq!(null_kind_for(&View::Constant(0, 0)), NULL_KIND_CBV);
+
+        let mut buffer = [0u32; 14];
+        buffer[0] = 1;
+        let desc = [0u32; 16];
+        assert_eq!(
+            null_kind_for(&View::Placed(false, buffer, desc)),
+            NULL_KIND_BUF_SRV
+        );
+        assert_eq!(
+            null_kind_for(&View::Placed(true, buffer, desc)),
+            NULL_KIND_BUF_UAV
+        );
+
+        let mut texture = [0u32; 14];
+        texture[0] = 3;
+        assert_eq!(
+            null_kind_for(&View::Placed(false, texture, desc)),
+            NULL_KIND_OTHER,
+            "texture null views retain their dimensions and are not skipped"
+        );
+        assert_eq!(
+            null_kind_for(&View::Placed(true, texture, desc)),
+            NULL_KIND_OTHER,
+            "texture UAV null views are not skipped"
+        );
+    }
+}
