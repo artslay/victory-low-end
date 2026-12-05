@@ -32,6 +32,7 @@ pub struct RequiredFile {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PackageCheck {
     pub missing: Vec<&'static RequiredFile>,
+    pub invalid: Vec<&'static RequiredFile>,
     pub other_size: Vec<(&'static RequiredFile, u64)>,
 }
 
@@ -51,6 +52,31 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     }],
 }];
 
+/// A required file that exists at the expected length but cannot be read or
+/// consists entirely of zeroes. This catches an interrupted-download result
+/// without relying on title asset hashes.
+fn unreadable_or_all_zero(path: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut buffer = [0u8; 64 * 1024];
+    let mut read_any = false;
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return true,
+        };
+        read_any = true;
+        if buffer[..n].iter().any(|&byte| byte != 0) {
+            return false;
+        }
+    }
+    !read_any
+}
+
 /// Checks the build's required files in the package folder `dir`.
 pub fn check_package(build: &'static KnownBuild, dir: &std::path::Path) -> PackageCheck {
     let mut check = PackageCheck::default();
@@ -60,7 +86,11 @@ pub fn check_package(build: &'static KnownBuild, dir: &std::path::Path) -> Packa
             .split('/')
             .fold(dir.to_path_buf(), |p, part| p.join(part));
         match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() && m.len() == file.size => {}
+            Ok(m) if m.is_file() && m.len() == file.size => {
+                if unreadable_or_all_zero(&path) {
+                    check.invalid.push(file);
+                }
+            }
             Ok(m) if m.is_file() => check.other_size.push((file, m.len())),
             _ => check.missing.push(file),
         }
@@ -95,7 +125,10 @@ mod tests {
                 .split('/')
                 .fold(dir.clone(), |p, part| p.join(part));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::File::create(path).unwrap().set_len(size).unwrap();
+            let mut file = std::fs::File::create(path).unwrap();
+            file.set_len(size).unwrap();
+            use std::io::Write;
+            file.write_all(&[1]).unwrap();
         }
         dir
     }
@@ -137,13 +170,36 @@ mod tests {
         let missing = package("missing", None);
         let check = check_package(build, &missing);
         assert_eq!(check.missing.len(), 1);
+        assert!(check.invalid.is_empty());
         assert!(check.other_size.is_empty());
         let _ = std::fs::remove_dir_all(&missing);
 
         let wrong = package("wrong", Some(build.required_files[0].size / 2));
         let check = check_package(build, &wrong);
         assert!(check.missing.is_empty());
+        assert!(check.invalid.is_empty());
         assert_eq!(check.other_size, [(&build.required_files[0], build.required_files[0].size / 2)]);
         let _ = std::fs::remove_dir_all(&wrong);
+    }
+
+    #[test]
+    fn a_right_sized_zeroed_database_is_rejected() {
+        let build = &KNOWN_BUILDS[0];
+        let dir = package("zeroed", None);
+        let path = build.required_files[0]
+            .path
+            .split('/')
+            .fold(dir.clone(), |p, part| p.join(part));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(build.required_files[0].size)
+            .unwrap();
+
+        let check = check_package(build, &dir);
+        assert!(check.missing.is_empty());
+        assert_eq!(check.invalid, [&build.required_files[0]]);
+        assert!(check.other_size.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
