@@ -537,6 +537,8 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// FINISHED at the beginning of the current non-empty batch.
 static BATCH_FROM: AtomicU64 = AtomicU64::new(0);
+/// Number of jobs added to the current batch (a stable denominator for the UI).
+static BATCH_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Serializes a new batch's baseline and first WAITING increment.
 static PROGRESS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -546,7 +548,9 @@ fn begin_progress_item() -> u64 {
     let _progress = PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if WAITING.load(Ordering::Relaxed) == 0 {
         BATCH_FROM.store(FINISHED.load(Ordering::Relaxed), Ordering::Relaxed);
+        BATCH_TOTAL.store(0, Ordering::Relaxed);
     }
+    BATCH_TOTAL.fetch_add(1, Ordering::Relaxed);
     WAITING.fetch_add(1, Ordering::Relaxed) + 1
 }
 
@@ -562,8 +566,12 @@ fn finish_progress_item() -> u64 {
 /// lock-free snapshot used by the in-game pipeline progress overlay.
 pub(crate) fn progress() -> (u64, u64, u64) {
     let pending = WAITING.load(Ordering::Relaxed);
-    let made = FINISHED.load(Ordering::Relaxed).saturating_sub(BATCH_FROM.load(Ordering::Relaxed));
-    (made, made.saturating_add(pending), pending)
+    let total = BATCH_TOTAL.load(Ordering::Relaxed);
+    let made = FINISHED
+        .load(Ordering::Relaxed)
+        .saturating_sub(BATCH_FROM.load(Ordering::Relaxed))
+        .min(total);
+    (made, total, pending)
 }
 
 /// Pipelines queued and not made yet (for existing wait and diagnostics paths).
