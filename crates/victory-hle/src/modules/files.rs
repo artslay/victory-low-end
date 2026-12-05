@@ -543,6 +543,45 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // destinations and retry a failed `ReadFile` forever. So the destination
 // is opened first, and not guarded again before the call is done.
 
+/// Whether a file call's error says the kernel could not read or write the
+/// memory it was given.
+fn no_access(error: u32) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_USER_BUFFER, ERROR_NOACCESS};
+    matches!(error, ERROR_NOACCESS | ERROR_INVALID_USER_BUFFER)
+}
+
+/// The kernel writes an asynchronous call's OVERLAPPED structure when done.
+fn before_overlapped(overlapped: *mut c_void) {
+    if !overlapped.is_null() {
+        super::xmem::before_kernel_write(overlapped as usize, 32);
+    }
+}
+
+/// Record the first title caller for reads rejected by the kernel's memory check.
+fn refused(what: &'static str, buffer: usize, len: usize, error: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 256 && !n.is_power_of_two() {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut::<c_void>(); 24];
+    // SAFETY: room for as many frames as requested.
+    let got = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let image = crate::runtime::main_image().unwrap_or(usize::MAX);
+    let caller = frames[..got as usize].iter().map(|&at| at as usize).find(|&at| at >= image && at - image < 1 << 30);
+    tracing::warn!(
+        n,
+        buffer = format_args!("{buffer:#x}"),
+        len,
+        error,
+        streamed = super::xmem::streamed(buffer, len),
+        by = caller.map(|at| format!("title+{:#x}", at - image)),
+        "{what}: the kernel could not use the title's memory"
+    );
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -550,13 +589,33 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    super::xmem::before_kernel_write(buffer as usize, len as usize);
+    before_overlapped(overlapped);
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
-    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-        file, buffer, len, read, overlapped,
-    );
+    let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+    let mut done = host_read(file, buffer, len, read, overlapped);
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
-    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let mut error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    // A synchronous kernel read cannot fault into the title's streamed-page
+    // handler. Retry through ordinary host memory, then copy into the title
+    // buffer in user mode, where the title's page handler can run.
+    if done == 0 && no_access(error) && overlapped.is_null() && super::xmem::streamed(buffer as usize, len as usize) {
+        refused("ReadFile", buffer as usize, len as usize, error);
+        let mut beside = vec![0u8; len as usize];
+        let mut n = 0u32;
+        done = host_read(file, beside.as_mut_ptr(), len, &mut n, overlapped);
+        // SAFETY: `buffer` has room for `len`; at most `n` bytes are copied.
+        unsafe {
+            error = windows_sys::Win32::Foundation::GetLastError();
+            if done != 0 {
+                std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer, n.min(len) as usize);
+                if !read.is_null() {
+                    read.write(n);
+                }
+            }
+        }
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.
