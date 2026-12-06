@@ -3165,7 +3165,6 @@ impl State {
                                 });
                             }
                         }
-                    }
                     continue;
                 }
                 if srv && slot == victory_shader::emit::SLOT_STRIDES {
