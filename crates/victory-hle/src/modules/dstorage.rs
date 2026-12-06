@@ -2566,13 +2566,13 @@ mod tests {
         l.lanes.insert(0, Lane::new(1, 64));
         l.lanes.insert(1, Lane::new(1, 64));
         // Hold 40 bytes so only 60 remain.
-        read(&mut l, 1, ZLIB, 40);
-        l.submit(1, false);
+        read(&mut l, 2, ZLIB, 40);
+        l.submit(2, false);
         let held = l.start().unwrap();
-        assert_eq!((held.lane, held.staging), (1, 40));
+        assert_eq!((held.lane, held.staging), (2, 40));
 
-        // The least-served lane 0 has an 80-byte read, but lane 1 has a
-        // 40-byte read that fits. The scheduler must not return None.
+        // Lane 0 has the least virtual time but its 80-byte head read does
+        // not fit. Lane 1's 40-byte read fits and must start instead.
         read(&mut l, 0, ZLIB, 80);
         read(&mut l, 1, ZLIB, 40);
         l.submit(0, false);
