@@ -1619,20 +1619,21 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// Returns a snapshot buffer to the pool. At most [`snapshots_kept`] are
+/// retained, with a strict 64 MiB aggregate cap. Oversized snapshots are
+/// returned to the allocator rather than pinning hundreds of MiB of idle RAM.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    const KEPT: usize = 64 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        let next = total.saturating_add(v.capacity());
+        if next > KEPT {
             break;
         }
+        total = next;
         kept += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
