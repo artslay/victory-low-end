@@ -2561,6 +2561,31 @@ mod tests {
     }
 
     #[test]
+    fn a_staging_blocked_lane_does_not_block_another_that_fits() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        // Hold 40 bytes so only 60 remain.
+        read(&mut l, 1, ZLIB, 40);
+        l.submit(1, false);
+        let held = l.start().unwrap();
+        assert_eq!((held.lane, held.staging), (1, 40));
+
+        // The least-served lane 0 has an 80-byte read, but lane 1 has a
+        // 40-byte read that fits. The scheduler must not return None.
+        read(&mut l, 0, ZLIB, 80);
+        read(&mut l, 1, ZLIB, 40);
+        l.submit(0, false);
+        l.submit(1, false);
+        let next = l.start().expect("a fitting lane should bypass the blocked lane");
+        assert_eq!((next.lane, next.staging), (1, 40));
+        l.finish(&held, Ok(()));
+        l.finish(&next, Ok(()));
+        let large = l.start().expect("the large request runs after space is freed");
+        assert_eq!((large.lane, large.staging), (0, 80));
+    }
+
+    #[test]
     fn a_status_waits_for_every_earlier_read() {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
