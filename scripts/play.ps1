@@ -37,6 +37,8 @@ if ($Safe) {
 } else {
     # Thin lists, the shared guard and the journal, the list of changed copies, the lean compare.
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+    # Queue submissions on the worker so recording threads can continue while prior GPU work is in flight.
+    $settings.VICTORY_ASYNC_SUBMIT = '1'
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_CARD_TOUCHED = '1'; $settings.VICTORY_CARD_COMPARE_EVERY = '30'
 }
