@@ -57,6 +57,8 @@ mod app {
     const CB_GETLBTEXT: u32 = 0x0148;
     const CB_GETLBTEXTLEN: u32 = 0x0149;
     const CB_SETCURSEL: u32 = 0x014E;
+    const CBN_SELCHANGE: u16 = 1;
+    const EN_CHANGE: u16 = 0x0300;
     const WM_SETFONT: u32 = 0x0030;
     const DEFAULT_GUI_FONT: i32 = 17;
     const PBS_MARQUEE: u32 = 0x0008;
@@ -238,6 +240,7 @@ mod app {
         fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Hwnd;
         fn CloseHandle(handle: Hwnd) -> i32;
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
 
     #[link(name = "psapi")]
@@ -280,6 +283,9 @@ mod app {
         progress: Hwnd,
         log: Hwnd,
         root: PathBuf,
+        settings_path: PathBuf,
+        settings_ready: bool,
+        settings_dirty: bool,
         child: Option<Child>,
         shader_child: Option<Child>,
         shader_log_reader: Option<File>,
@@ -304,6 +310,123 @@ mod app {
         let mut buffer = vec![0u16; len + 1];
         let count = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
         String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+    }
+
+    #[derive(Clone, Debug)]
+    struct LauncherSettings {
+        game_exe: String,
+        profile: usize,
+        output_mode: usize,
+        render_scale: usize,
+        watchdog: bool,
+        frame_generation: usize,
+        skip_movies: bool,
+        ambient: bool,
+        fsr: bool,
+        fsr_directory: String,
+    }
+
+    impl Default for LauncherSettings {
+        fn default() -> Self {
+            Self {
+                game_exe: String::new(),
+                profile: 0,
+                output_mode: 2,
+                render_scale: 0,
+                watchdog: true,
+                frame_generation: 0,
+                skip_movies: false,
+                ambient: false,
+                fsr: false,
+                fsr_directory: String::new(),
+            }
+        }
+    }
+
+    fn encode_setting(value: &str) -> String {
+        let mut encoded = String::with_capacity(value.len());
+        for byte in value.as_bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_./:\\ ".contains(byte) {
+                encoded.push(*byte as char);
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
+    }
+
+    fn decode_setting(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    decoded.push(byte);
+                    index += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+        String::from_utf8_lossy(&decoded).into_owned()
+    }
+
+    fn load_launcher_settings(path: &Path) -> LauncherSettings {
+        let mut settings = LauncherSettings::default();
+        let Ok(contents) = fs::read_to_string(path) else { return settings; };
+        for line in contents.lines() {
+            let Some((key, raw_value)) = line.split_once('=') else { continue; };
+            let value = decode_setting(raw_value.trim());
+            match key.trim() {
+                "game_exe" => settings.game_exe = value,
+                "profile" => settings.profile = value.parse::<usize>().ok().filter(|v| *v <= 1).unwrap_or(settings.profile),
+                "output_mode" => settings.output_mode = value.parse::<usize>().ok().filter(|v| *v <= 3).unwrap_or(settings.output_mode),
+                "render_scale" => settings.render_scale = value.parse::<usize>().ok().filter(|v| *v <= 3).unwrap_or(settings.render_scale),
+                "watchdog" => settings.watchdog = value == "1",
+                "frame_generation" => settings.frame_generation = value.parse::<usize>().ok().filter(|v| *v <= 2).unwrap_or(settings.frame_generation),
+                "skip_movies" => settings.skip_movies = value == "1",
+                "ambient" => settings.ambient = value == "1",
+                "fsr" => settings.fsr = value == "1",
+                "fsr_directory" => settings.fsr_directory = value,
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    fn save_launcher_settings(path: &Path, settings: &LauncherSettings) -> Result<(), String> {
+        let parent = path.parent().ok_or_else(|| "Некорректный путь настроек лаунчера.".to_owned())?;
+        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
+        let contents = format!(
+            "version=1\\ngame_exe={}\\nprofile={}\\noutput_mode={}\\nrender_scale={}\\nwatchdog={}\\nframe_generation={}\\nskip_movies={}\\nambient={}\\nfsr={}\\nfsr_directory={}\\n",
+            encode_setting(&settings.game_exe),
+            settings.profile,
+            settings.output_mode,
+            settings.render_scale,
+            u8::from(settings.watchdog),
+            settings.frame_generation,
+            u8::from(settings.skip_movies),
+            u8::from(settings.ambient),
+            u8::from(settings.fsr),
+            encode_setting(&settings.fsr_directory),
+        );
+
+        // Replace the previous file only after the new contents are complete.
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let temporary = path.with_file_name(format!("launcher.ini.tmp-{nonce}"));
+        fs::write(&temporary, contents)
+            .map_err(|e| format!("Не удалось записать временные настройки {}: {e}", temporary.display()))?;
+        let from = wide(&temporary.to_string_lossy());
+        let to = wide(&path.to_string_lossy());
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } == 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Не удалось обновить настройки {}: {error}", path.display()));
+        }
+        Ok(())
     }
 
     fn append_log(state: &AppState, line: &str) {
@@ -492,9 +615,6 @@ mod app {
         control(state, ID_FSR_DIR_LABEL, "STATIC", "Каталог AMD FSR SDK:", 0, 0);
         state.fsr_dir_edit = control(state, ID_FSR_DIR, "EDIT", "", WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
         state.fsr_browse = control(state, ID_FSR_BROWSE, "BUTTON", "Выбрать loader...", 0, 0);
-        if let Some(dir) = std::env::var_os("VICTORY_FIDELITYFX_DIR") {
-            set_text(state.fsr_dir_edit, &PathBuf::from(dir).to_string_lossy());
-        }
         state.precompile_button = control(state, ID_PRECOMPILE, "BUTTON", "Компиляция шейдеров", 0, 0);
         state.launch_button = control(state, ID_LAUNCH, "BUTTON", "Запустить игру", 0, 0);
         state.status = control(state, ID_STATUS, "STATIC", "Готово к запуску", 0, 0);
@@ -505,19 +625,25 @@ mod app {
         control(state, ID_LOG_LABEL, "STATIC", "Журнал запуска:", 0, 0);
         state.log = control(state, ID_LOG, "EDIT", "", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE);
         unsafe { SendMessageW(state.log, EM_SETLIMITTEXT, 1_000_000, 0); }
+        apply_launcher_settings(state);
         apply_control_font(state);
         update_render_scale_availability(state);
 
         if let Some(game) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
+            // A command-line path is a one-run override; the saved UI path
+            // remains unchanged unless the user edits it in the launcher.
             set_text(state.game_edit, &game.to_string_lossy());
-        } else if let Some(game) = discover_game(&state.root) {
-            set_text(state.game_edit, &game.to_string_lossy());
-            append_log(state, &format!("Найдена игра: {}", game.display()));
-        } else {
-            append_log(state, "Выберите EXE игры кнопкой «Обзор...». ");
+        } else if get_text(state.game_edit).trim().is_empty() {
+            if let Some(game) = discover_game(&state.root) {
+                set_text(state.game_edit, &game.to_string_lossy());
+                append_log(state, &format!("Найдена игра: {}", game.display()));
+            } else {
+                append_log(state, "Выберите EXE игры кнопкой «Обзор...». ");
+            }
         }
         append_log(state, &format!("Runtime: {}", state.root.display()));
         layout(state);
+        state.settings_ready = true;
         unsafe { SetTimer(state.hwnd, 1, 500, std::ptr::null_mut()); }
     }
 
@@ -618,6 +744,51 @@ mod app {
 
     fn combo_index(hwnd: Hwnd) -> usize {
         unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0).max(0) as usize }
+    }
+
+    fn launcher_settings_from_controls(state: &AppState) -> LauncherSettings {
+        LauncherSettings {
+            game_exe: get_text(state.game_edit),
+            profile: combo_index(state.console_combo).min(1),
+            output_mode: combo_index(state.output_combo).min(3),
+            render_scale: combo_index(state.render_scale_combo).min(3),
+            watchdog: watchdog_enabled(state),
+            frame_generation: combo_index(state.framegen_combo).min(2),
+            skip_movies: unsafe { SendMessageW(state.skip_movies_check, BM_GETCHECK, 0, 0) == BST_CHECKED },
+            ambient: ambient_enabled(state),
+            fsr: unsafe { SendMessageW(state.fsr_check, BM_GETCHECK, 0, 0) == BST_CHECKED },
+            fsr_directory: get_text(state.fsr_dir_edit),
+        }
+    }
+
+    fn apply_launcher_settings(state: &AppState) {
+        let settings = load_launcher_settings(&state.settings_path);
+        set_text(state.game_edit, &settings.game_exe);
+        unsafe {
+            SendMessageW(state.console_combo, CB_SETCURSEL, settings.profile, 0);
+            SendMessageW(state.output_combo, CB_SETCURSEL, settings.output_mode, 0);
+            SendMessageW(state.render_scale_combo, CB_SETCURSEL, settings.render_scale, 0);
+            SendMessageW(state.framegen_combo, CB_SETCURSEL, settings.frame_generation, 0);
+            SendMessageW(state.watchdog_check, BM_SETCHECK, if settings.watchdog { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+            SendMessageW(state.skip_movies_check, BM_SETCHECK, if settings.skip_movies { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+            SendMessageW(state.ambient_check, BM_SETCHECK, if settings.ambient { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+            SendMessageW(state.fsr_check, BM_SETCHECK, if settings.fsr { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+        }
+        set_text(state.fsr_dir_edit, &settings.fsr_directory);
+        if settings.fsr_directory.is_empty() {
+            if let Some(dir) = std::env::var_os("VICTORY_FIDELITYFX_DIR") {
+                set_text(state.fsr_dir_edit, &PathBuf::from(dir).to_string_lossy());
+            }
+        }
+    }
+
+    fn flush_launcher_settings(state: &mut AppState, force: bool) {
+        if !force && !state.settings_dirty { return; }
+        let settings = launcher_settings_from_controls(state);
+        state.settings_dirty = false;
+        if let Err(error) = save_launcher_settings(&state.settings_path, &settings) {
+            append_log(state, &format!("Не удалось сохранить настройки лаунчера: {error}"));
+        }
     }
 
     fn update_render_scale_availability(state: &AppState) {
@@ -806,6 +977,7 @@ mod app {
     }
 
     fn precompile_shaders(state: &mut AppState) {
+        flush_launcher_settings(state, true);
         if state.shader_child.is_some() { return; }
         if state.child.is_some() {
             error_box(state.hwnd, "Сначала завершите игру: precompile использует тот же shader cache.");
@@ -858,6 +1030,7 @@ mod app {
     }
 
     fn launch_game(state: &mut AppState) {
+        flush_launcher_settings(state, true);
         if state.child.is_some() { return; }
         if state.shader_child.is_some() {
             error_box(state.hwnd, "Дождитесь завершения компиляции шейдеров перед запуском игры.");
@@ -1164,7 +1337,9 @@ mod app {
             WM_CREATE => { state.hwnd = hwnd; build_controls(state); 0 }
             WM_SIZE => { layout(state); 0 }
             WM_COMMAND => {
-                match (w_param & 0xFFFF) as u16 {
+                let id = (w_param & 0xFFFF) as u16;
+                let notification = ((w_param >> 16) & 0xFFFF) as u16;
+                match id {
                     ID_BROWSE => browse_game(state),
                     ID_CONSOLE | ID_FSR => update_render_scale_availability(state),
                     ID_FSR_BROWSE => browse_fsr(state),
@@ -1172,10 +1347,20 @@ mod app {
                     ID_PRECOMPILE => precompile_shaders(state),
                     _ => {}
                 }
+                let persisted_change = match id {
+                    ID_GAME | ID_FSR_DIR => notification == EN_CHANGE,
+                    ID_CONSOLE | ID_OUTPUT | ID_RENDER_SCALE | ID_FRAMEGEN => notification == CBN_SELCHANGE,
+                    ID_WATCHDOG | ID_SKIP_MOVIES | ID_AMBIENT | ID_FSR => notification == 0,
+                    _ => false,
+                };
+                if state.settings_ready && persisted_change {
+                    state.settings_dirty = true;
+                }
                 0
             }
-            WM_TIMER => { poll_child(state); 0 }
+            WM_TIMER => { flush_launcher_settings(state, false); poll_child(state); 0 }
             WM_DESTROY => {
+                flush_launcher_settings(state, true);
                 if let Some(child) = state.child.as_mut() { let _ = child.kill(); }
                 if let Some(child) = state.shader_child.as_mut() { let _ = child.kill(); }
                 unsafe { KillTimer(hwnd, 1); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(pointer)); PostQuitMessage(0); }
@@ -1189,6 +1374,13 @@ mod app {
         let launcher = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("VIctoryLauncher.exe"));
         let launcher_dir = launcher.parent().unwrap_or(Path::new(".")).to_path_buf();
         let root = find_root(&launcher_dir);
+        let settings_path = match local_data_dir() {
+            Ok(directory) => directory.join("launcher.ini"),
+            Err(error) => {
+                error_box(std::ptr::null_mut(), &format!("Не удалось определить каталог настроек лаунчера: {error}"));
+                return;
+            }
+        };
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
         let class_name = wide("VIctoryLowEndLauncherWindow");
         let title = wide("VICTORY LOW-END");
@@ -1211,7 +1403,8 @@ mod app {
             launch_button: std::ptr::null_mut(),
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
-            root, child: None, shader_child: None,
+            root, settings_path, settings_ready: false, settings_dirty: false,
+            child: None, shader_child: None,
             shader_log_reader: None, shader_log_pending: Vec::new(),
             watchdog_pressure_samples: 0, watchdog_triggered: false,
         };
