@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// selected by choose before d3d12.dll is loaded.
 #[unsafe(no_mangle)]
 #[used]
+#[allow(non_upper_case_globals)]
 pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 
 /// Selects the runtime version matching the DLL beside the executable, or
