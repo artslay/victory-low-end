@@ -177,7 +177,7 @@ mod tests {
         let section = optional + 0xf0;
         dll[0..2].copy_from_slice(b"MZ");
         u32_at(&mut dll, 0x3c, pe as u32);
-        dll[pe..pe + 4].copy_from_slice(b"PE\\0\\0");
+        dll[pe..pe + 4].copy_from_slice(b"PE\0\0");
         u16_at(&mut dll, pe + 6, 1);
         u16_at(&mut dll, pe + 20, 0xf0);
         u16_at(&mut dll, optional, 0x20b);
@@ -200,7 +200,7 @@ mod tests {
         u32_at(&mut dll, 0x244, 0x1060);
         u16_at(&mut dll, 0x248, 0);
         u32_at(&mut dll, 0x250, version);
-        dll[0x260..0x270].copy_from_slice(b"D3D12SDKVersion\\0");
+        dll[0x260..0x270].copy_from_slice(b"D3D12SDKVersion\0");
         dll
     }
 
