@@ -1004,6 +1004,23 @@ pub struct Carry {
     samples: Vec<i16>,
 }
 
+impl Carry {
+    /// Builds a carried overlap from its serialized components.
+    pub fn from_parts(block_len: [u16; 2], samples: Vec<i16>) -> Self {
+        Self { block_len, samples }
+    }
+
+    /// The previous block length of each channel.
+    pub fn block_len(&self) -> [u16; 2] {
+        self.block_len
+    }
+
+    /// Interleaved overlap samples, one half-frame per channel.
+    pub fn samples(&self) -> &[i16] {
+        &self.samples
+    }
+}
+
 impl Decoder {
     /// Carries the overlap into the next decoder of an XMA stream.
     /// The console's successive contexts of one voice chain through this buffer.
