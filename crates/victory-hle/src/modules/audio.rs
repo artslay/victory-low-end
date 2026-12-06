@@ -749,7 +749,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame[..voice.frame.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
