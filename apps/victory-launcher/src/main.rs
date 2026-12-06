@@ -442,7 +442,7 @@ mod app {
 
         #[test]
         fn setting_values_round_trip_line_breaks() {
-            let value = "first line\\nsecond line\\rthird line";
+            let value = "first line\nsecond line\rthird line";
             assert_eq!(decode_setting(&encode_setting(value)), value);
         }
     }
@@ -648,8 +648,7 @@ mod app {
         update_render_scale_availability(state);
 
         if let Some(game) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
-            // A command-line path is a one-run override; the saved UI path
-            // remains unchanged unless the user edits it in the launcher.
+            // A command-line path takes priority over the saved launcher path.
             set_text(state.game_edit, &game.to_string_lossy());
         } else if get_text(state.game_edit).trim().is_empty() {
             if let Some(game) = discover_game(&state.root) {
@@ -660,6 +659,7 @@ mod app {
             }
         }
         append_log(state, &format!("Runtime: {}", state.root.display()));
+        append_log(state, &format!("Настройки лаунчера: {}", state.settings_path.display()));
         layout(state);
         state.settings_ready = true;
         unsafe { SetTimer(state.hwnd, 1, 500, std::ptr::null_mut()); }
