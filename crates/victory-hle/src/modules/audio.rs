@@ -351,12 +351,13 @@ fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
         return false;
     };
     let carry = decoder.carry();
+    let block_len = carry.block_len();
     out[..4].copy_from_slice(&CARRY_TAG);
     out[4] = channels as u8;
     out[5] = 0;
-    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
-    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
-    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
+    out[6..8].copy_from_slice(&block_len[0].to_le_bytes());
+    out[8..10].copy_from_slice(&block_len[1].to_le_bytes());
+    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(carry.samples()) {
         pair.copy_from_slice(&s.to_le_bytes());
     }
     true
@@ -374,10 +375,10 @@ fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Dec
     if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
         return None;
     }
-    let carry = xma::Carry {
-        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
-        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
-    };
+    let carry = xma::Carry::from_parts(
+        [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
+        bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
+    );
     bytes[..4].fill(0);
     let mut decoder = xma::Decoder::new(channels, rate);
     decoder.resume(&carry).then_some(decoder)
