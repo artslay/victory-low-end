@@ -981,8 +981,7 @@ impl Decoder {
         }
     }
 
-    /// Goes on from what another decoder of the same channels carried
-    /// ([`Decoder::carry`]); one of other channels is not taken.
+    /// Goes on from what another decoder of the same channels carried.
     pub fn resume(&mut self, carry: &Carry) -> bool {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
             return false;
@@ -1001,8 +1000,8 @@ impl Decoder {
         true
     }
 
-    /// The overlap left after the last frame, then silence: half a frame of
-    /// samples per channel.
+    /// Flushes the remaining overlap (half a frame per channel) and resets
+    /// the decoder for another independent stream.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
