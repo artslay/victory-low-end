@@ -134,6 +134,7 @@ unsafe impl Sync for SdkPath {}
 
 #[unsafe(no_mangle)]
 #[used]
+#[allow(non_upper_case_globals)]
 pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
 
 #[cfg(test)]
