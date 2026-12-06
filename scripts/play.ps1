@@ -40,6 +40,8 @@ if ($Safe) {
     # Queue submissions on the worker so recording threads can continue while prior GPU work is in flight.
     $settings.VICTORY_ASYNC_SUBMIT = '1'
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
+    # Mark descriptor slots from the title's stores; retain the write-watch fallback.
+    $settings.VICTORY_PORT_DESCRIPTORS = '1'
     $settings.VICTORY_CARD_TOUCHED = '1'; $settings.VICTORY_CARD_COMPARE_EVERY = '30'
 }
 # Every ray test answers "nothing hit", unless the title's own ray tracing is asked for. The shader
