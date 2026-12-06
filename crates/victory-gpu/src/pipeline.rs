@@ -69,6 +69,9 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Cached classification for the multi-dispatch BVH builder path.
+    #[cfg(windows)]
+    builder_spilled: OnceLock<bool>,
 }
 
 impl Shader {
@@ -130,6 +133,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                builder_spilled: OnceLock::new(),
             })
         })
         .clone()
@@ -243,12 +248,21 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
-    let stores = programs.is_empty() || programs.iter().any(stores);
+    // Decode each native program at most once while deriving both store
+    // capabilities. These scans run for every newly translated shader.
+    let (mut stores, mut stores_by_address) = (programs.is_empty(), programs.is_empty());
+    for program in &programs {
+        if stores && stores_by_address {
+            break;
+        }
+        let (program_stores, program_stores_by_address) = store_flags(program);
+        stores |= program_stores;
+        stores_by_address |= program_stores_by_address;
+    }
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -321,12 +335,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    *shader.builder_spilled.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| victory_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    })
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -396,50 +412,42 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
+/// Whether a console program can store to buffer memory and/or through raw
+/// addresses. Decode its native ISA once for both capabilities; unknown
+/// code remains conservative so required memory mirroring is never skipped.
 #[cfg(windows)]
-fn stores(program: &victory_shader::NativeProgram) -> bool {
+fn store_flags(program: &victory_shader::NativeProgram) -> (bool, bool) {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true);
     };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
+    let (mut stores, mut stores_by_address) = (false, false);
+    for instruction in &code {
+        let name = instruction.name();
+        match instruction.encoding {
             Encoding::Mubuf
             | Encoding::Mtbuf
             | Encoding::Smem
             | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            | Encoding::Global => {
+                let writes_memory = name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+                stores |= writes_memory;
+                if matches!(instruction.encoding, Encoding::Flat | Encoding::Global) {
+                    stores_by_address |= writes_memory;
+                }
+            }
+            Encoding::Sop1 => {
+                stores |= name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+            }
+            _ => {}
         }
-    })
-}
-
-/// Whether a console program can store to memory through raw addresses
-/// (`crate::memory`): a flat or global store or atomic, or code that does
-/// not decode. The programs that only walk ray-tracing structures do not,
-/// whatever they store through views.
-#[cfg(windows)]
-fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-    })
+        if stores && stores_by_address {
+            break;
+        }
+    }
+    (stores, stores_by_address)
 }
 
 #[repr(C)]
