@@ -122,6 +122,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    // DirectStorage commonly reads scattered asset ranges from pack files:
+    // do not let sequential read-ahead fetch unrelated data.
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     if path.is_null() {
         return E_INVALIDARG;
     }
@@ -132,7 +135,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_RANDOM_ACCESS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -532,13 +535,33 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
-/// Thread count for DirectStorage requests (defaults to the host's logical CPUs).
+/// How many workers share the title's processors when auto mode is requested:
+/// a quarter of the logical CPUs, bounded to 2..=8.
+fn shared_workers(processors: usize) -> usize {
+    (processors / 4).clamp(2, 8)
+}
+
+/// Selects worker count from VICTORY_DSTORAGE_WORKERS and the host CPU count.
+/// A positive integer preserves explicit control; "auto" leaves CPU headroom.
+fn workers_from(value: Option<&str>, all: usize) -> usize {
+    match value.map(str::trim) {
+        Some("auto") => shared_workers(all),
+        Some(value) => value.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(all),
+        None => all,
+    }
+}
+
 fn workers() -> usize {
-    std::env::var("VICTORY_DSTORAGE_WORKERS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+    let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let asked = std::env::var("VICTORY_DSTORAGE_WORKERS").ok();
+    let workers = workers_from(asked.as_deref(), all);
+    tracing::info!(
+        workers,
+        processors = all,
+        asked = asked.as_deref(),
+        "dstorage: worker count"
+    );
+    workers
 }
 
 /// Whether DirectStorage workers yield priority to the title.
@@ -1991,6 +2014,25 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn auto_workers_leave_cpu_headroom() {
+        assert_eq!(shared_workers(16), 4);
+        assert_eq!(shared_workers(12), 3);
+        assert_eq!(shared_workers(8), 2);
+        assert_eq!(shared_workers(4), 2);
+        assert_eq!(shared_workers(1), 2);
+        assert_eq!(shared_workers(64), 8);
+    }
+
+    #[test]
+    fn worker_count_preserves_manual_overrides() {
+        assert_eq!(workers_from(Some("auto"), 16), 4);
+        assert_eq!(workers_from(Some("6"), 16), 6);
+        assert_eq!(workers_from(Some("0"), 16), 16);
+        assert_eq!(workers_from(Some("invalid"), 16), 16);
+        assert_eq!(workers_from(None, 16), 16);
+    }
 
     thread_local! {
         static TEST_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
