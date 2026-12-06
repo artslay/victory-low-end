@@ -64,6 +64,8 @@ mod app {
     const DEFAULT_GUI_FONT: i32 = 17;
     const PBS_MARQUEE: u32 = 0x0008;
     const PBM_SETMARQUEE: u32 = 0x040A;
+    const PBM_SETPOS: u32 = 0x0402;
+    const PBM_SETRANGE32: u32 = 0x0406;
     const SW_HIDE: i32 = 0;
     const SW_SHOW: i32 = 5;
     const EM_SETSEL: u32 = 0x00B1;
@@ -288,10 +290,11 @@ mod app {
         settings_ready: bool,
         settings_dirty: bool,
         child: Option<Child>,
-        warm_child: Option<Child>,
-        warm_log_reader: Option<File>,
-        warm_log_pending: Vec<u8>,
-        warm_resume: bool,
+        run_log_reader: Option<File>,
+        run_log_pending: Vec<u8>,
+        pipeline_progress_batch: u64,
+        pipeline_progress_made: u64,
+        pipeline_progress_total: u64,
         shader_child: Option<Child>,
         shader_log_reader: Option<File>,
         shader_log_pending: Vec<u8>,
@@ -540,18 +543,48 @@ mod app {
         }
     }
 
-    fn poll_warm_output(state: &mut AppState, flush: bool) {
+    fn set_pipeline_progress(
+        state: &mut AppState,
+        batch: u64,
+        made: u64,
+        total: u64,
+        pending: u64,
+        holding: bool,
+    ) {
+        state.pipeline_progress_batch = batch;
+        state.pipeline_progress_made = made;
+        state.pipeline_progress_total = total;
+        if state.progress.is_null() || total == 0 {
+            return;
+        }
+        let position = ((u128::from(made.min(total)) * 1000) / u128::from(total)) as usize;
+        unsafe {
+            SendMessageW(state.progress, PBM_SETMARQUEE, 0, 0);
+            SendMessageW(state.progress, PBM_SETRANGE32, 0, 1000);
+            SendMessageW(state.progress, PBM_SETPOS, position, 0);
+            ShowWindow(state.progress, SW_SHOW);
+        }
+        if holding {
+            set_text(state.status, &format!("Компиляция pipeline в меню выбора игрока: {made}/{total}"));
+        } else if pending == 0 {
+            set_text(state.status, &format!("Компиляция pipeline завершена: {made}/{total}"));
+        } else {
+            set_text(state.status, &format!("Компиляция pipeline: {made}/{total}, осталось {pending}"));
+        }
+    }
+
+    fn poll_runtime_output(state: &mut AppState, flush: bool) {
         let mut bytes = Vec::new();
-        let read_error = match state.warm_log_reader.as_mut() {
+        let read_error = match state.run_log_reader.as_mut() {
             Some(reader) => reader.read_to_end(&mut bytes).err().map(|error| error.to_string()),
             None => None,
         };
         if let Some(error) = read_error {
-            state.warm_log_reader = None;
-            append_log(state, &format!("Не удалось читать журнал prewarm: {error}"));
+            state.run_log_reader = None;
+            append_log(state, &format!("Не удалось читать runtime log для прогресса PSO: {error}"));
         }
 
-        let mut pending = std::mem::take(&mut state.warm_log_pending);
+        let mut pending = std::mem::take(&mut state.run_log_pending);
         pending.extend_from_slice(&bytes);
         let mut lines = Vec::new();
         let mut start = 0usize;
@@ -570,14 +603,23 @@ mod app {
                 lines.push(String::from_utf8_lossy(&pending[start..end]).into_owned());
             }
         } else if start < pending.len() {
-            state.warm_log_pending.extend_from_slice(&pending[start..]);
+            state.run_log_pending.extend_from_slice(&pending[start..]);
         }
+
         for line in lines {
             let line = strip_ansi(&line);
-            if line.contains("pipelines known") || line.contains(" of ") {
-                set_text(state.status, &format!("Prewarm: {line}"));
+            let Some(values) = line.strip_prefix("VICTORY_PIPELINE_PROGRESS ") else { continue };
+            let mut fields = values.split_whitespace();
+            let parsed = (
+                fields.next().and_then(|v| v.parse::<u64>().ok()),
+                fields.next().and_then(|v| v.parse::<u64>().ok()),
+                fields.next().and_then(|v| v.parse::<u64>().ok()),
+                fields.next().and_then(|v| v.parse::<u64>().ok()),
+                fields.next().and_then(|v| v.parse::<u8>().ok()),
+            );
+            if let (Some(batch), Some(made), Some(total), Some(pending), Some(holding)) = parsed {
+                set_pipeline_progress(state, batch, made, total, pending, holding != 0);
             }
-            append_log(state, &format!("Prewarm: {line}"));
         }
     }
 
@@ -1039,17 +1081,6 @@ mod app {
         Ok((game, game_dir))
     }
 
-    fn kill_process_tree(child: &mut Child) {
-        let pid = child.id().to_string();
-        // The warm command launches its own worker processes. Kill the whole
-        // tree when the launcher closes, not only the parent process.
-        let _ = Command::new("taskkill.exe")
-            .args(["/PID", pid.as_str(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = child.kill();
-    }
-
     fn precompile_shaders(state: &mut AppState) {
         flush_launcher_settings(state, true);
         if state.shader_child.is_some() { return; }
@@ -1107,66 +1138,9 @@ mod app {
         }
     }
 
-    fn spawn_known_pipeline_warm(
-        runtime: &Path,
-        game_dir: &Path,
-        cache: &Path,
-        data: &Path,
-        config: &Path,
-        logs: &Path,
-        root: &Path,
-    ) -> Result<Option<(Child, File, PathBuf)>, String> {
-        let known = cache.join("pipelines").join("known-pipelines.bin");
-        let known_bytes = match fs::metadata(&known) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("Не удалось проверить {}: {error}", known.display())),
-        };
-        if known_bytes < 4 {
-            return Ok(None);
-        }
-
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let log_path = logs.join(format!("pipeline_warm_{stamp}.log"));
-        let stdout = File::create(&log_path)
-            .map_err(|error| format!("{}: {error}", log_path.display()))?;
-        let stderr = stdout.try_clone()
-            .map_err(|error| format!("Не удалось открыть журнал prewarm: {error}"))?;
-        let reader = File::open(&log_path)
-            .map_err(|error| format!("Не удалось открыть журнал prewarm для чтения: {error}"))?;
-
-        let mut command = Command::new(runtime);
-        command.arg("warm").arg("--jobs").arg("2")
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .creation_flags(CREATE_NO_WINDOW);
-        // Match the main runtime's environment policy. Keep the Windows
-        // process environment but clear inherited tuning flags before
-        // installing the same translation-affecting values as the game.
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy().to_ascii_uppercase();
-            if name.starts_with("VICTORY_") || name.starts_with("MIMALLOC_") {
-                command.env_remove(key);
-            }
-        }
-        command.env("VICTORY_CONFIG", config)
-            .env("VICTORY_GAME_DIR", game_dir)
-            .env("VICTORY_CACHE_DIR", cache)
-            .env("VICTORY_DATA_DIR", data)
-            .env("VICTORY_LOG", "info")
-            .env("VICTORY_RT_MISS", "1")
-            .env("VICTORY_D3D12_BACKGROUND", "0");
-        let child = command.spawn()
-            .map_err(|error| format!("Не удалось запустить offline pipeline warmup: {error}"))?;
-        Ok(Some((child, reader, log_path)))
-    }
-
     fn launch_game(state: &mut AppState) {
         flush_launcher_settings(state, true);
-        if state.child.is_some() || state.warm_child.is_some() { return; }
-        let resume_after_warm = std::mem::replace(&mut state.warm_resume, false);
+        if state.child.is_some() { return; }
         if state.shader_child.is_some() {
             error_box(state.hwnd, "Дождитесь завершения компиляции шейдеров перед запуском игры.");
             return;
@@ -1211,41 +1185,12 @@ mod app {
             None
         };
 
-        let prewarm_note = if resume_after_warm {
-            "Prewarm завершён; запускаю игру.".to_owned()
-        } else {
-            match spawn_known_pipeline_warm(&runtime, game_dir, &cache, &data, &config, &logs, &state.root) {
-                Ok(Some((child, reader, log_path))) => {
-                    let pid = child.id();
-                    state.warm_child = Some(child);
-                    state.warm_log_reader = Some(reader);
-                    state.warm_log_pending.clear();
-                    set_shader_progress(state, true);
-                    set_text(state.status, &format!("Предварительная компиляция pipeline (PID {pid})"));
-                    append_log(state, "До запуска игры компилирую все ранее сохранённые title pipelines.");
-                    append_log(state, "Ранние PSO обрабатываются первыми; новые для первого запуска останутся runtime fallback.");
-                    append_log(state, &format!("Журнал prewarm: {}", log_path.display()));
-                    unsafe {
-                        EnableWindow(state.launch_button, 0);
-                        EnableWindow(state.precompile_button, 0);
-                    }
-                    return;
-                }
-                Ok(None) => {
-                    "Prewarm пропущен: база title pipelines пока пуста; первый запуск сформирует её.".to_owned()
-                }
-                Err(error) => {
-                    append_log(state, &format!("Prewarm не запущен, продолжаю обычный запуск: {error}"));
-                    "Prewarm не выполнен; новые PSO будут подготовлены во время загрузки.".to_owned()
-                }
-            }
-        };
-
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let stdout_path = logs.join(format!("run_{stamp}.log"));
         let stderr_path = logs.join(format!("run_{stamp}.err.log"));
         let stdout = match File::create(&stdout_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stdout_path.display())); return; } };
         let stderr = match File::create(&stderr_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stderr_path.display())); return; } };
+        let run_log_reader = File::open(&stdout_path).ok();
 
         let keep_amd_glass_prepass = std::env::var_os("VICTORY_AMD_GLASS_PREPASS")
             .is_some_and(|value| value.to_string_lossy() == "1");
@@ -1358,6 +1303,11 @@ mod app {
             Ok(child) => {
                 let pid = child.id();
                 state.child = Some(child);
+                state.run_log_reader = run_log_reader;
+                state.run_log_pending.clear();
+                state.pipeline_progress_batch = 0;
+                state.pipeline_progress_made = 0;
+                state.pipeline_progress_total = 0;
                 unsafe { EnableWindow(state.launch_button, 0); }
                 set_text(state.status, &format!("Runtime запущен (PID {pid})"));
                 append_log(state, &format!("Игра: {}", game.display()));
@@ -1367,8 +1317,8 @@ mod app {
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
                 append_log(state, "Профиль производительности: optimized (scripts/play.ps1, не Safe).");
-                append_log(state, "Pipeline book: VICTORY_PIPELINE_BOOK=1 — сохраняю все известные описания PSO для prewarm перед следующим запуском.");
-                append_log(state, &prewarm_note);
+                append_log(state, "Pipeline book: VICTORY_PIPELINE_BOOK=1 — описания PSO сохраняются и прогреваются внутриигровыми worker-потоками в меню.");
+                append_log(state, "Компиляция PSO выполняется только внутри игры; лаунчер показывает счётчики фактической очереди runtime.");
                 append_log(state, "Renderer workers: VICTORY_THIN=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_RELAY=2.");
                 append_log(state, "Optimizations: JOIN_PARTS=8, UPLOAD_AHEAD=1, PORT_GUARD=1, PORT_JOURNAL=1, CARD_TOUCHED=1, CARD_COMPARE_EVERY=30.");
                 append_log(state, "D3D12 driver background shader/PSO work: disabled (VICTORY_D3D12_BACKGROUND=0). Set it to 1 to restore the driver default.");
@@ -1471,9 +1421,8 @@ mod app {
     }
 
     fn poll_child(state: &mut AppState) {
-        // Stream compiler and pipeline-prewarm output into the GUI log.
         poll_shader_output(state, false);
-        poll_warm_output(state, false);
+        poll_runtime_output(state, false);
 
         if watchdog_enabled(state) && !state.watchdog_triggered {
             if let Some(pid) = state.child.as_ref().map(Child::id) {
@@ -1497,6 +1446,9 @@ mod app {
             None => None,
         };
         if let Some(result) = result {
+            poll_runtime_output(state, true);
+            state.run_log_reader = None;
+            state.run_log_pending.clear();
             state.child = None;
             state.watchdog_pressure_samples = 0;
             unsafe { EnableWindow(state.launch_button, 1); }
@@ -1537,46 +1489,7 @@ mod app {
             }
         }
 
-        let warm_result = match state.warm_child.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(status)) => Some(Ok(status.code().unwrap_or(-1))),
-                Ok(None) => None,
-                Err(error) => {
-                    let message = error.to_string();
-                    kill_process_tree(child);
-                    Some(Err(message))
-                }
-            },
-            None => None,
-        };
-        if let Some(result) = warm_result {
-            poll_warm_output(state, true);
-            state.warm_log_reader = None;
-            state.warm_log_pending.clear();
-            state.warm_child = None;
-            set_shader_progress(state, false);
-            unsafe {
-                EnableWindow(state.precompile_button, 1);
-                EnableWindow(state.launch_button, 1);
-            }
-            match result {
-                Ok(0) => {
-                    append_log(state, "Offline pipeline warmup завершён; запускаю игру.");
-                    set_text(state.status, "Пайплайны подготовлены; запускаю игру");
-                }
-                Ok(code) => {
-                    append_log(state, &format!("Offline pipeline warmup завершился с кодом {code}; запускаю игру с runtime PSO fallback."));
-                    set_text(state.status, "Prewarm не полностью завершён; запускаю игру");
-                }
-                Err(error) => {
-                    append_log(state, &format!("Ошибка ожидания offline pipeline warmup: {error}; запускаю игру с runtime PSO fallback."));
-                    set_text(state.status, "Ошибка prewarm; запускаю игру");
-                }
-            }
-            state.warm_resume = true;
-            launch_game(state);
-            return;
-        }
+
     }
 
     unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, w_param: usize, l_param: isize) -> isize {
@@ -1620,7 +1533,6 @@ mod app {
             WM_DESTROY => {
                 if let Some(child) = state.child.as_mut() { let _ = child.kill(); }
                 if let Some(child) = state.shader_child.as_mut() { let _ = child.kill(); }
-                if let Some(child) = state.warm_child.as_mut() { kill_process_tree(child); }
                 unsafe { KillTimer(hwnd, 1); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(pointer)); PostQuitMessage(0); }
                 0
             }
@@ -1662,8 +1574,8 @@ mod app {
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
             root, settings_path, settings_ready: false, settings_dirty: false,
-            child: None, warm_child: None, warm_log_reader: None,
-            warm_log_pending: Vec::new(), warm_resume: false,
+            child: None, run_log_reader: None, run_log_pending: Vec::new(),
+            pipeline_progress_batch: 0, pipeline_progress_made: 0, pipeline_progress_total: 0,
             shader_child: None, shader_log_reader: None, shader_log_pending: Vec::new(),
             watchdog_pressure_samples: 0, watchdog_triggered: false,
         };
