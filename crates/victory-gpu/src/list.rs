@@ -929,7 +929,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         #[cfg(windows)]
         {
             list.earlier.clear();
-        list.gate.clear();
+            list.gate.clear();
             if list.host.is_none()
                 && let Some(fresh) = closed_list()
             {
