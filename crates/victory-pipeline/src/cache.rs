@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -54,6 +56,14 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
+        // Coalesce only cold misses for this output path. Cache hits above
+        // stay lock-free; different keys can still convert concurrently.
+        let flight = Flight::new(&path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        if path.is_file() {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: concurrent miss already published");
+            return Ok(path.clone());
+        }
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -73,7 +83,54 @@ impl Cache {
                 return Err(err.into());
             }
         }
-        Ok(path)
+        Ok(path.clone())
+    }
+}
+
+type FlightMap = HashMap<PathBuf, Arc<Mutex<()>>>;
+
+fn flights() -> &'static Mutex<FlightMap> {
+    static FLIGHTS: OnceLock<Mutex<FlightMap>> = OnceLock::new();
+    FLIGHTS.get_or_init(Mutex::default)
+}
+
+/// Coalesces concurrent cache misses for one output path. The path is borrowed
+/// so the flight registry owns only the Arc lock and a key while conversion runs.
+struct Flight<'a> {
+    path: &'a Path,
+    lock: Option<Arc<Mutex<()>>>,
+}
+
+impl<'a> Flight<'a> {
+    fn new(path: &'a Path) -> Self {
+        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
+        let lock = match active.get(path) {
+            Some(lock) => Arc::clone(lock),
+            None => Arc::clone(active.entry(path.to_path_buf()).or_default()),
+        };
+        Self {
+            path,
+            lock: Some(lock),
+        }
+    }
+
+    fn lock(&self) -> &Mutex<()> {
+        self.lock.as_deref().expect("live cache flight")
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
+        // Release our Arc under the registry lock. Otherwise two departing
+        // callers could both see another Arc and neither remove the entry.
+        drop(self.lock.take());
+        if active
+            .get(self.path)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            active.remove(self.path);
+        }
     }
 }
 
@@ -125,6 +182,62 @@ mod tests {
             self.runs.fetch_add(1, Ordering::Relaxed);
             Ok(input.to_ascii_uppercase())
         }
+    }
+
+    #[test]
+    fn concurrent_cold_misses_convert_once() {
+        const WORKERS: usize = 12;
+        struct SlowUpper(AtomicUsize);
+        impl Converter for SlowUpper {
+            fn id(&self) -> &'static str { "test.slow-upper" }
+            fn version(&self) -> u32 { 1 }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let converter = SlowUpper(AtomicUsize::new(0));
+        let start = std::sync::Barrier::new(WORKERS);
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                let (cache, converter, start) = (&cache, &converter, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let path = cache.get_or_convert(converter, b"same asset").unwrap();
+                    assert_eq!(std::fs::read(path).unwrap(), b"SAME ASSET");
+                });
+            }
+        });
+        assert_eq!(converter.0.load(Ordering::Relaxed), 1);
+        let path = cache.path_for(&CacheKey::new(&converter, b"same asset"));
+        assert!(!flights().lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn failed_conversion_releases_its_flight_for_retry() {
+        struct Retry(AtomicUsize);
+        impl Converter for Retry {
+            fn id(&self) -> &'static str { "test.retry" }
+            fn version(&self) -> u32 { 1 }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    anyhow::bail!("first conversion fails");
+                }
+                Ok(input.to_vec())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let converter = Retry(AtomicUsize::new(0));
+        assert!(cache.get_or_convert(&converter, b"retry").is_err());
+        let path = cache.get_or_convert(&converter, b"retry").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"retry");
+        let key = CacheKey::new(&converter, b"retry");
+        assert!(!flights().lock().unwrap().contains_key(&cache.path_for(&key)));
     }
 
     #[test]
