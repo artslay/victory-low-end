@@ -403,85 +403,17 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(mut lists, mut order) => {
-                        // Consecutive runs have no pending wait or signal
-                        // between them, so submit their lists together.
-                        #[cfg(feature = "diagnostics")]
-                        let mut joined_runs = 1u64;
-                        loop {
-                            let mut next_run_at = None;
-                            for (index, item) in held.iter().enumerate() {
-                                match item {
-                                    Held::Wait(fence, value) => {
-                                        // Only cross a fence that has actually
-                                        // completed. Do not elide a forced wait.
-                                        if crate::fence::completed(*fence as This) < *value {
-                                            break;
-                                        }
-                                    }
-                                    Held::Value(wait) => {
-                                        // value_met may mean a future flight is
-                                        // expected to write it. LARP carries that
-                                        // dependency in after; Victory does not,
-                                        // so merge only when memory already has it.
-                                        if !wait.met() {
-                                            break;
-                                        }
-                                    }
-                                    Held::Run(..) => {
-                                        next_run_at = Some(index);
-                                        break;
-                                    }
-                                    Held::Signal(..) => break,
-                                }
-                            }
-                            let Some(index) = next_run_at else {
-                                break;
-                            };
-                            // Every item before this run was a wait already satisfied in
-                            // memory or by its fence, so it no longer separates
-                            // the two submissions.
-                            for _ in 0..index {
-                                let _ = held.remove(0);
-                            }
-                            if let Held::Run(next_lists, next_order) = held.remove(0) {
-                                let offset = lists.len();
-                                lists.extend(next_lists);
-                                order.extend(next_order.into_iter().map(|index| index + offset));
-                                #[cfg(feature = "diagnostics")]
-                                {
-                                    joined_runs += 1;
-                                }
-                            } else {
-                                unreachable!("held run changed while its queue lock was held");
-                            }
-                        }
+                    Held::Run(lists, order) => {
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
-                                "RUN held batch of {joined_runs} submissions, {} lists (forced {all})",
+                                "RUN held submission of {} lists (forced {all})",
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
                             host.execute_late(lists, order);
                         } else {
                             let ran = {
@@ -495,14 +427,13 @@ fn drain_held(all: bool) {
                                     None => false,
                                 }
                             };
-                            // They have run: their host lists are used again.
                             if ran {
                                 crate::list::recycle(lists, &order);
                             }
                         }
                         if all {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, joined_runs);
+                            crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
