@@ -234,6 +234,12 @@ try {
         }
     }
 
+    # The local play script launches target\diag\victory.exe, so keep the
+    # exact same Agility runtime beside that executable as in the ZIP.
+    $runtimeAgility = Join-Path (Split-Path -Parent $runtimeExe) 'D3D12'
+    New-Item -ItemType Directory -Force -Path $runtimeAgility | Out-Null
+    Copy-Item -LiteralPath @($sdkFiles[0], $sdkFiles[1]) -Destination $runtimeAgility -Force
+
     $stagingRoot = Join-Path $repoRoot 'dist\zip-staging'
     $bundleRoot = Join-Path (Join-Path $stagingRoot 'content') 'victory'
     $bundleDiag = Join-Path $bundleRoot 'target\diag'
