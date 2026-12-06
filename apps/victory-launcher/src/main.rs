@@ -541,6 +541,47 @@ mod app {
         }
     }
 
+    fn poll_warm_output(state: &mut AppState, flush: bool) {
+        let mut bytes = Vec::new();
+        let read_error = match state.warm_log_reader.as_mut() {
+            Some(reader) => reader.read_to_end(&mut bytes).err().map(|error| error.to_string()),
+            None => None,
+        };
+        if let Some(error) = read_error {
+            state.warm_log_reader = None;
+            append_log(state, &format!("Не удалось читать журнал prewarm: {error}"));
+        }
+
+        let mut pending = std::mem::take(&mut state.warm_log_pending);
+        pending.extend_from_slice(&bytes);
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        for (index, byte) in pending.iter().enumerate() {
+            if *byte == b'\n' {
+                let mut end = index;
+                if end > start && pending[end - 1] == b'\r' { end -= 1; }
+                lines.push(String::from_utf8_lossy(&pending[start..end]).into_owned());
+                start = index + 1;
+            }
+        }
+        if flush {
+            if start < pending.len() {
+                let mut end = pending.len();
+                if end > start && pending[end - 1] == b'\r' { end -= 1; }
+                lines.push(String::from_utf8_lossy(&pending[start..end]).into_owned());
+            }
+        } else if start < pending.len() {
+            state.warm_log_pending.extend_from_slice(&pending[start..]);
+        }
+        for line in lines {
+            let line = strip_ansi(&line);
+            if line.contains("pipelines known") || line.contains(" of ") {
+                set_text(state.status, &format!("Prewarm: {line}"));
+            }
+            append_log(state, &format!("Prewarm: {line}"));
+        }
+    }
+
     fn set_shader_progress(state: &AppState, active: bool) {
         if state.progress.is_null() {
             return;
