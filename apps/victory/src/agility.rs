@@ -163,6 +163,53 @@ mod tests {
         assert_eq!(agility_version(b"no version here"), None);
     }
 
+    fn pe_with_sdk_export(version: u32) -> Vec<u8> {
+        fn u16_at(bytes: &mut [u8], at: usize, value: u16) {
+            bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn u32_at(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut dll = vec![0u8; 0x500];
+        let pe = 0x80;
+        let optional = pe + 24;
+        let section = optional + 0xf0;
+        dll[0..2].copy_from_slice(b"MZ");
+        u32_at(&mut dll, 0x3c, pe as u32);
+        dll[pe..pe + 4].copy_from_slice(b"PE\\0\\0");
+        u16_at(&mut dll, pe + 6, 1);
+        u16_at(&mut dll, pe + 20, 0xf0);
+        u16_at(&mut dll, optional, 0x20b);
+        u32_at(&mut dll, optional + 112, 0x1000);
+        u32_at(&mut dll, optional + 116, 0x100);
+
+        // One section maps RVA 0x1000..0x12ff to file offset 0x200..0x4ff.
+        u32_at(&mut dll, section + 8, 0x300);
+        u32_at(&mut dll, section + 12, 0x1000);
+        u32_at(&mut dll, section + 16, 0x300);
+        u32_at(&mut dll, section + 20, 0x200);
+
+        let export = 0x200;
+        u32_at(&mut dll, export + 20, 1);
+        u32_at(&mut dll, export + 24, 1);
+        u32_at(&mut dll, export + 28, 0x1040);
+        u32_at(&mut dll, export + 32, 0x1044);
+        u32_at(&mut dll, export + 36, 0x1048);
+        u32_at(&mut dll, 0x240, 0x1050);
+        u32_at(&mut dll, 0x244, 0x1060);
+        u16_at(&mut dll, 0x248, 0);
+        u32_at(&mut dll, 0x250, version);
+        dll[0x260..0x270].copy_from_slice(b"D3D12SDKVersion\\0");
+        dll
+    }
+
+    #[test]
+    fn reads_the_sdk_version_from_a_pe_data_export() {
+        assert_eq!(exported_sdk_version(&pe_with_sdk_export(620)), Some(620));
+        assert_eq!(exported_sdk_version(&pe_with_sdk_export(4)), Some(4));
+    }
+
     #[test]
     fn invalid_or_truncated_pe_files_are_rejected() {
         assert_eq!(exported_sdk_version(&[0u8; 256]), None);
