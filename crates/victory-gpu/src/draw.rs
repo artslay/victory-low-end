@@ -2900,7 +2900,7 @@ impl State {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
             // D3D12 accepts at most the view and sampler heaps here.
-            // Retain COM objects on the list, but avoid an allocated Vec.
+            // Retain COM objects on the list and use a fixed stack array.
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut heap_count = 0usize;
             if let Some(h) = view_heap {
@@ -2914,12 +2914,9 @@ impl State {
                 heap_count += 1;
             }
             if heap_count != 0 {
-                let raw: [*mut core::ffi::c_void; 2] = core::array::from_fn(|i| {
-                    heaps[i].as_ref().map_or(core::ptr::null_mut(), |h| h.as_raw() as *mut _)
-                });
-                // SAFETY: an open list, shader-visible heaps, and COM handles
-                // retained by list.keep until the command list is submitted.
-                unsafe { list.list.SetDescriptorHeaps(&raw[..heap_count]); }
+                // SAFETY: an open list, shader-visible heaps retained by
+                // list.keep until the command list is submitted.
+                unsafe { list.list.SetDescriptorHeaps(&heaps[..heap_count]); }
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
