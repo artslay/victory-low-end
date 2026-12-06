@@ -967,7 +967,7 @@ impl Lanes {
                 let (seq, read) = lane.reads.front()?;
                 let need = staging_bytes(&read.request);
                 staging_room(self.staged, self.staging, need)
-                    .then_some((if oldest { (seq, 0, id) } else { (lane.clock, seq, id) }, id))
+                    .then_some((if oldest { (*seq, 0, id) } else { (lane.clock, *seq, id) }, id))
             })
             .min()
             .map(|(_, id)| id);
