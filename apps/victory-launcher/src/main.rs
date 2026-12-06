@@ -1047,36 +1047,44 @@ mod app {
         }
     }
 
-    fn warm_known_pipelines(
+    fn spawn_known_pipeline_warm(
         runtime: &Path,
         game_dir: &Path,
         cache: &Path,
         data: &Path,
         config: &Path,
+        logs: &Path,
         root: &Path,
-    ) -> Result<String, String> {
+    ) -> Result<Option<(Child, File, PathBuf)>, String> {
         let known = cache.join("pipelines").join("known-pipelines.bin");
         let known_bytes = match fs::metadata(&known) {
             Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok("Prewarm: база pipeline ещё не создана; первый запуск запишет её.".to_owned());
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("Не удалось проверить {}: {error}", known.display())),
         };
         if known_bytes < 4 {
-            return Ok("Prewarm: база pipeline пока пуста; первый запуск запишет её.".to_owned());
+            return Ok(None);
         }
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let log_path = logs.join(format!("pipeline_warm_{stamp}.log"));
+        let stdout = File::create(&log_path)
+            .map_err(|error| format!("{}: {error}", log_path.display()))?;
+        let stderr = stdout.try_clone()
+            .map_err(|error| format!("Не удалось открыть журнал prewarm: {error}"))?;
+        let reader = File::open(&log_path)
+            .map_err(|error| format!("Не удалось открыть журнал prewarm для чтения: {error}"))?;
 
         let mut command = Command::new(runtime);
         command.arg("warm").arg("--jobs").arg("2")
             .current_dir(root)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
             .creation_flags(CREATE_NO_WINDOW);
-        // The game child clears inherited VICTORY_* and MIMALLOC_* variables
-        // before installing its explicit profile. Do the same here so the
-        // prewarmed DXIL/PSO fingerprint cannot diverge from the game run.
+        // Match the main runtime's environment policy. Keep the Windows
+        // process environment but clear inherited tuning flags before
+        // installing the same translation-affecting values as the game.
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy().to_ascii_uppercase();
             if name.starts_with("VICTORY_") || name.starts_with("MIMALLOC_") {
@@ -1090,56 +1098,9 @@ mod app {
             .env("VICTORY_LOG", "info")
             .env("VICTORY_RT_MISS", "1")
             .env("VICTORY_D3D12_BACKGROUND", "0");
-        let mut child = command.spawn().map_err(|error| {
-            format!("Не удалось запустить offline pipeline warmup: {error}")
-        })?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        let output = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let stdout = child.stdout.take().map(|mut pipe| {
-                        let mut bytes = Vec::new();
-                        let _ = pipe.read_to_end(&mut bytes);
-                        bytes
-                    }).unwrap_or_default();
-                    let stderr = child.stderr.take().map(|mut pipe| {
-                        let mut bytes = Vec::new();
-                        let _ = pipe.read_to_end(&mut bytes);
-                        bytes
-                    }).unwrap_or_default();
-                    break std::process::Output { status, stdout, stderr };
-                }
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Offline pipeline warmup превысил общий лимит 300 секунд; продолжаю запуск с runtime PSO fallback.".to_owned());
-                }
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("Ошибка ожидания offline pipeline warmup: {error}"));
-                }
-            }
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let report = stdout.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        if !output.status.success() {
-            return Err(format!(
-                "Offline pipeline warmup завершился с кодом {}. {} {}",
-                output.status.code().unwrap_or(-1),
-                report,
-                stderr.lines().last().unwrap_or("")
-            ));
-        }
-        Ok(if report.is_empty() {
-            "Prewarm: известные pipelines обработаны.".to_owned()
-        } else {
-            format!("Prewarm завершён: {report}")
-        })
+        let child = command.spawn()
+            .map_err(|error| format!("Не удалось запустить offline pipeline warmup: {error}"))?;
+        Ok(Some((child, reader, log_path)))
     }
 
     fn launch_game(state: &mut AppState) {
