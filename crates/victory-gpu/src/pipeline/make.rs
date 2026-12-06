@@ -729,6 +729,39 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Runs a wait with the frame's remaining budget, accounting actual elapsed
+/// time after the wait rather than reserving the entire remainder while a
+/// recording thread sleeps. Each pipeline class owns its own `SPENT` slot.
+fn run_with_frame_budget(
+    spent_lock: &Mutex<(u64, Duration)>,
+    budget: Duration,
+    frame: u64,
+    f: impl FnOnce(Duration),
+) {
+    let left = {
+        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, Duration::ZERO);
+        }
+        budget.saturating_sub(spent.1)
+    };
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    f(left);
+    let waited = started.elapsed();
+    {
+        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A frame that began meanwhile has its own budget.
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_add(waited);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, waited.as_micros() as u64);
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -753,65 +786,35 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now): [0] compute, [1] screen, [2] raster.
+    // The frame budget is independent for compute, screen and raster work.
     static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
     let spent_of = &SPENT[slot];
-    let shared = shared_budget();
-    let left = {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
-    };
-    if left.is_zero() {
-        return;
-    }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
-    let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitPso, || {
-            done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0
-        });
-    }
-    drop(held);
-    let waited = started.elapsed().min(left);
-    waiting.end();
-    if screen && waited > Duration::from_millis(500) {
-        tracing::info!(
-            ms = waited.as_millis() as u64,
-            made = p.made.get().is_some(),
-            shaders = ?p.shaders,
-            "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
-        );
-    }
-    {
-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
+    run_with_frame_budget(spent_of, budget, frame, |left| {
+        let started = Instant::now();
+        let (lock, done) = &DONE;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while p.made.get().is_none() {
+            let rest = left.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
             }
+            held = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitPso, || {
+                done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0
+            });
         }
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
+        drop(held);
+        let waited = started.elapsed().min(left);
+        if screen && waited > Duration::from_millis(500) {
+            tracing::info!(
+                ms = waited.as_millis() as u64,
+                made = p.made.get().is_some(),
+                shaders = ?p.shaders,
+                "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+            );
+        }
+    });
+    waiting.end();
 }
 
 const NOT_QUEUED: u8 = 0;
