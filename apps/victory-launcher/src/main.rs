@@ -1451,6 +1451,11 @@ mod app {
             state.run_log_pending.clear();
             state.child = None;
             state.watchdog_pressure_samples = 0;
+            if state.pipeline_progress_total == 0
+                || state.pipeline_progress_made < state.pipeline_progress_total
+            {
+                unsafe { ShowWindow(state.progress, SW_HIDE); }
+            }
             unsafe { EnableWindow(state.launch_button, 1); }
             match result {
                 Ok(code) => {
