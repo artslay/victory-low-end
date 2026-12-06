@@ -26,24 +26,6 @@ use crate::indirect::uav_barrier;
 use crate::object::This;
 use crate::pipeline::host::{EmulatedMeshPipeline, HostPipeline, Stage};
 
-/// Pixel shaders whose first dispatch/draw bakes persistent title data
-/// (decoration LUTs, BRDF tables and lighting integration). Their first use
-/// must not be dropped merely because driver PSO creation exceeds one frame.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
-    "c0a7fe77b1862e10",
-    "0d1575a396dfe513",
-    "b7cfd8dda91ebb6b",
-    "280967ad158cee0b",
-    "fcee612943c008e0",
-    "d126bcae5d5d8d26",
-    "a467d848ace5810d",
-    "8992ac65c3b6b5eb",
-    "f9b6e2728e0628b0",
-    "1b86ffadd1d70850",
-    "8919e24c5ce2816a",
-    "2a0d503ba0532798",
-];
-
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -240,7 +222,7 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 /// Pixel shaders whose outputs are produced once at load, world entry, or
 /// frame reset: decoration bakes/blends and environment-lighting LUT passes.
 /// The hashes are the first 16 hex digits shown in frame listings.
-const BAKE_PIXEL_SHADERS: [&str; 12] = [
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
     // PS_BakeDecorations_*
     "c0a7fe77b1862e10",
     "0d1575a396dfe513",
