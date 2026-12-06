@@ -59,11 +59,5 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
-    # Warm every previously recorded title PSO before the title starts loading
-    # its world. On the first run the pipeline book is empty and this is a no-op.
-    & $victory warm --jobs 2
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Pipeline warmup failed with exit code $LASTEXITCODE; continuing with runtime PSO compilation."
-    }
     & $victory run $Exe --console $Console --execute
 } finally { Pop-Location }
