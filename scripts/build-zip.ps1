@@ -169,9 +169,32 @@ try {
     }
 
     Write-Host 'Checking the runtime Agility SDK exports...' -ForegroundColor Yellow
-    $exportOutput = (& $runtimeExe inspect $runtimeExe --exports 2>&1 | Out-String)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not inspect runtime exports:$([Environment]::NewLine)$exportOutput"
+    # The runtime intentionally writes its selected Agility version to stderr
+    # during startup. Capture native stdout/stderr as files so PowerShell does
+    # not turn that diagnostic line into a NativeCommandError under Stop mode.
+    $inspectStdout = [IO.Path]::GetTempFileName()
+    $inspectStderr = [IO.Path]::GetTempFileName()
+    $inspectExitCode = -1
+    try {
+        & $runtimeExe inspect $runtimeExe --exports 1> $inspectStdout 2> $inspectStderr
+        $inspectExitCode = $LASTEXITCODE
+
+        $inspectStdoutText = [IO.File]::ReadAllText($inspectStdout)
+        $inspectStderrText = [IO.File]::ReadAllText($inspectStderr)
+        $exportOutput = $inspectStdoutText
+        if (-not [string]::IsNullOrWhiteSpace($inspectStderrText)) {
+            if (-not [string]::IsNullOrWhiteSpace($exportOutput)) {
+                $exportOutput += [Environment]::NewLine
+            }
+            $exportOutput += $inspectStderrText
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $inspectStdout, $inspectStderr -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($inspectExitCode -ne 0) {
+        throw "Could not inspect runtime exports (exit code $inspectExitCode):$([Environment]::NewLine)$exportOutput"
     }
     if ($exportOutput -notmatch '(?m)\bD3D12SDKVersion\b' -or
         $exportOutput -notmatch '(?m)\bD3D12SDKPath\b') {
@@ -307,7 +330,7 @@ try {
     Write-Host "Launcher   : $launcherExe"
     Write-Host "Archive    : $zipPath"
     Write-Host ("ZIP size   : {0:N1} MiB" -f ($archive.Length / 1MB))
-    Write-Host 'Included: runtime, Agility SDK 1.619.x, minimal launcher and required runtime scripts.'
+    Write-Host "Included: runtime, Agility SDK $AgilityVersion, minimal launcher and required runtime scripts."
     Write-Host 'Game files and user-specific cache/data/config are not included.'
 }
 finally {
