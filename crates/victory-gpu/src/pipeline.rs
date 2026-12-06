@@ -526,6 +526,18 @@ pub(crate) fn progress_state() -> make::ProgressState {
     make::progress_state()
 }
 
+/// Whether the title's initial pipeline batch is holding menu input.
+pub fn holding_input() -> bool {
+    #[cfg(windows)]
+    {
+        make::holding_input()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Tracks a one-off D3D12 helper shader/PSO created outside the title pipeline queue.
 #[cfg(windows)]
 pub(crate) fn external_compile_job(name: &'static str) -> make::ExternalCompileGuard {
@@ -746,6 +758,8 @@ fn hand_out(
     let host = make::shared(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
+    #[cfg(windows)]
+    make::created(&host);
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
