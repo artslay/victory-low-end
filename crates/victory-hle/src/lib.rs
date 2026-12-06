@@ -33,6 +33,12 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the runtime.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+// The loader's generated stubs read this exact C-layout block by byte offset.
+#[cfg(windows)]
+const _: () = assert!(
+    std::mem::size_of::<victory_gpu::port_descriptors::Marks>()
+        == victory_loader::descriptor_sites::MARKS_LEN
+);
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
