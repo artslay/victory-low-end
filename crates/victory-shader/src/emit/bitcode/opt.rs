@@ -3091,7 +3091,8 @@ mod tests {
         let block = m.new_block();
         let (opcode, handle, row) = (m.i32(59), m.i32(0), m.i32(7));
         let constant = m.call(block, cbuffer, vec![opcode, handle, row]);
-        let next_row = m.bin(block, Bin::Add, row, m.i32(1));
+        let one = m.i32(1);
+        let next_row = m.bin(block, Bin::Add, row, one);
         let dynamic = m.call(block, cbuffer, vec![opcode, handle, next_row]);
 
         let effects = m.effects();
