@@ -1458,8 +1458,9 @@ mod app {
     }
 
     fn poll_child(state: &mut AppState) {
-        // Stream compiler stdout/stderr into the same GUI log while it runs.
+        // Stream compiler and pipeline-prewarm output into the GUI log.
         poll_shader_output(state, false);
+        poll_warm_output(state, false);
 
         if watchdog_enabled(state) && !state.watchdog_triggered {
             if let Some(pid) = state.child.as_ref().map(Child::id) {
@@ -1522,6 +1523,44 @@ mod app {
                 Err(e) => { set_text(state.status, "Ошибка проверки компиляции шейдеров"); append_log(state, &format!("Ошибка ожидания shader precompile: {e}")); }
             }
         }
+
+        let warm_result = match state.warm_child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(Ok(status.code().unwrap_or(-1))),
+                Ok(None) => None,
+                Err(error) => Some(Err(error.to_string())),
+            },
+            None => None,
+        };
+        if let Some(result) = warm_result {
+            poll_warm_output(state, true);
+            state.warm_log_reader = None;
+            state.warm_log_pending.clear();
+            state.warm_child = None;
+            state.warm_log_path = None;
+            set_shader_progress(state, false);
+            unsafe {
+                EnableWindow(state.precompile_button, 1);
+                EnableWindow(state.launch_button, 1);
+            }
+            match result {
+                Ok(0) => {
+                    append_log(state, "Offline pipeline warmup завершён; запускаю игру.");
+                    set_text(state.status, "Пайплайны подготовлены; запускаю игру");
+                }
+                Ok(code) => {
+                    append_log(state, &format!("Offline pipeline warmup завершился с кодом {code}; запускаю игру с runtime PSO fallback."));
+                    set_text(state.status, "Prewarm не полностью завершён; запускаю игру");
+                }
+                Err(error) => {
+                    append_log(state, &format!("Ошибка ожидания offline pipeline warmup: {error}; запускаю игру с runtime PSO fallback."));
+                    set_text(state.status, "Ошибка prewarm; запускаю игру");
+                }
+            }
+            state.warm_resume = true;
+            launch_game(state);
+            return;
+        }
     }
 
     unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, w_param: usize, l_param: isize) -> isize {
@@ -1565,6 +1604,7 @@ mod app {
             WM_DESTROY => {
                 if let Some(child) = state.child.as_mut() { let _ = child.kill(); }
                 if let Some(child) = state.shader_child.as_mut() { let _ = child.kill(); }
+                if let Some(child) = state.warm_child.as_mut() { let _ = child.kill(); }
                 unsafe { KillTimer(hwnd, 1); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(pointer)); PostQuitMessage(0); }
                 0
             }
