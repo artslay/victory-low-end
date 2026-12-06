@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -274,6 +275,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.slot_states = (0..counts[4]).map(|_| AtomicU8::new(SLOT_INACTIVE)).collect();
     S_OK
 }
 
@@ -406,6 +408,10 @@ struct Trace {
     ended_ms: Option<u128>,
 }
 
+const SLOT_INACTIVE: u8 = 0;
+const SLOT_ACTIVE: u8 = 1;
+const SLOT_DRAINED: u8 = 2;
+
 struct Xma {
     /// Host address of the context array.
     array: usize,
@@ -413,12 +419,16 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Lock-free state lets the decode thread skip disabled or drained slots
+    /// without taking their per-context mutex.
+    slot_states: Vec<AtomicU8>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        slot_states: Vec::new(),
     };
 }
 
@@ -496,6 +506,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        self.slot_states[index as usize].store(SLOT_ACTIVE, Ordering::Release);
         drop(slot);
         wake_decoder();
     }
@@ -504,9 +515,12 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let mut slot = lock(&self.voices[index as usize]);
+        let Some(voice) = slot.take() else {
             return;
         };
+        self.slot_states[index as usize].store(SLOT_INACTIVE, Ordering::Release);
+        drop(slot);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -551,13 +565,33 @@ impl Xma {
 
     /// Fills every enabled context's output as far as it has room.
     fn pump(&self) {
+        if self.array == 0 {
+            return;
+        }
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
+            let state = self.slot_states[index as usize].load(Ordering::Acquire);
+            if state == SLOT_INACTIVE {
+                continue;
+            }
+            let Some(context) = self.context(index) else {
+                continue;
+            };
+            if context.field(0, 22, 5) == 0 || context.field(1, 31, 1) == 0 {
+                continue;
+            }
+            if state == SLOT_DRAINED && context.field(0, 20, 2) == 0 {
+                continue;
+            }
+            if let Some(voice) = &mut *lock(&self.voices[index as usize]) {
                 pump(context, voice);
+                let next_state = if voice.ended && voice.pcm.is_empty() {
+                    SLOT_DRAINED
+                } else {
+                    SLOT_ACTIVE
+                };
+                self.slot_states[index as usize].store(next_state, Ordering::Release);
                 active += 1;
             }
         }
