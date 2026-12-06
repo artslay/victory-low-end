@@ -110,10 +110,8 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// Make known host pipelines before a run. With --used, only pipelines
+    /// recorded by earlier runs are made; the title itself is never executed.
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: two thirds of the logical cores).
@@ -128,7 +126,7 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
-        /// (What the processes it starts are given.)
+        /// A hidden child process makes these stored pipeline indices.
         #[arg(long, hide = true)]
         these: Option<String>,
     },
