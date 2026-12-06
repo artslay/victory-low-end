@@ -1221,6 +1221,9 @@ mod app {
             .env("VICTORY_RT_MISS", "1")
             .env("VICTORY_MEMORY_CARD_MB", "512")
             .env("VICTORY_COMPILER_GUARD", "1")
+            // Record the exact title pipeline descriptions so the next launch
+            // can compile their host PSOs before executing the title.
+            .env("VICTORY_PIPELINE_BOOK", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
             .env("VICTORY_OUTPUT", &display_mode)
             // Match the optimized non-Safe profile from scripts/play.ps1.
@@ -1318,6 +1321,7 @@ mod app {
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
                 append_log(state, "Профиль производительности: optimized (scripts/play.ps1, не Safe).");
+                append_log(state, "Pipeline book: VICTORY_PIPELINE_BOOK=1 — сохраняю описания PSO для prewarm перед следующим запуском.");
                 append_log(state, &prewarm_note);
                 append_log(state, "Renderer workers: VICTORY_THIN=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_RELAY=2.");
                 append_log(state, "Optimizations: JOIN_PARTS=8, UPLOAD_AHEAD=1, PORT_GUARD=1, PORT_JOURNAL=1, CARD_TOUCHED=1, CARD_COMPARE_EVERY=30.");
