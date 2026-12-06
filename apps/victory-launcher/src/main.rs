@@ -1154,6 +1154,9 @@ mod app {
             .env("VICTORY_ASYNC_SUBMIT", "1")
             .env("VICTORY_PORT_GUARD", "1")
             .env("VICTORY_PORT_JOURNAL", "1")
+            // Mark descriptor slots at the title stores; missed sites are still
+            // covered by the renderer port's periodic write-watch fallback.
+            .env("VICTORY_PORT_DESCRIPTORS", "1")
             .env("VICTORY_CARD_TOUCHED", "1")
             .env("VICTORY_CARD_COMPARE_EVERY", "30");
         if keep_amd_glass_prepass {
