@@ -2623,7 +2623,7 @@ fn has_nonuniform_readfirstlane(x: &Parts<'_>, p: &Program) -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 7] {
+pub fn host_settings() -> [u32; 8] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
@@ -2632,6 +2632,7 @@ pub fn host_settings() -> [u32; 7] {
         host_min_wave(),
         u32::from(emulate_mesh()),
         u32::from(barycentrics_supported()),
+        u32::from(heap_first_lane()),
     ]
 }
 
@@ -2648,6 +2649,28 @@ thread_local! {
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that descriptor-heap indices are used on an AMD GPU.
+/// This is separate from RDNA-only floating-point lowering: the heap-index
+/// workaround applies to AMD's D3D12 drivers across RDNA generations.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether to scalarize uniform descriptor-heap indices on AMD.
+///
+/// VICTORY_HEAP_FIRST_LANE=1 forces the workaround and =0 disables it.
+/// By default it is enabled on AMD and disabled on other vendors. This is a
+/// shader-translation setting and is included in host_settings so cached
+/// DXIL translated with a different policy is never reused.
+pub fn heap_first_lane() -> bool {
+    match std::env::var("VICTORY_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
