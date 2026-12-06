@@ -198,6 +198,8 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// GPU descriptor base registered in GPU_RANGES for title address lookup.
+    gpu: u64,
     /// CPU-side null views used to clear completed dynamic table ranges.
     null_views: Option<ID3D12DescriptorHeap>,
     /// Set while dedicated VRAM is tight so discarded dynamic slots release references.
@@ -2246,6 +2248,7 @@ impl HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
+            gpu,
             null_views: None,
             texture_pressure: std::sync::atomic::AtomicBool::new(false),
             cpu,
@@ -8253,3 +8256,13 @@ mod null_kind_tests {
         );
     }
 }
+/// Removes the heap's GPU-address range before its descriptor heap is released.
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        GPU_RANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(gpu, _, _, _)| gpu != self.gpu);
+    }
+}
+
