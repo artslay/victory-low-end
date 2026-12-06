@@ -46,6 +46,7 @@ mod app {
     const BST_UNCHECKED: isize = 0;
     const WM_CREATE: u32 = 0x0001;
     const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
     const WM_SIZE: u32 = 0x0005;
     const WM_COMMAND: u32 = 0x0111;
     const WM_TIMER: u32 = 0x0113;
@@ -1376,8 +1377,11 @@ mod app {
                 0
             }
             WM_TIMER => { flush_launcher_settings(state, false); poll_child(state); 0 }
-            WM_DESTROY => {
+            WM_CLOSE => {
                 flush_launcher_settings(state, true);
+                unsafe { DefWindowProcW(hwnd, message, w_param, l_param) }
+            }
+            WM_DESTROY => {
                 if let Some(child) = state.child.as_mut() { let _ = child.kill(); }
                 if let Some(child) = state.shader_child.as_mut() { let _ = child.kill(); }
                 unsafe { KillTimer(hwnd, 1); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(pointer)); PostQuitMessage(0); }
