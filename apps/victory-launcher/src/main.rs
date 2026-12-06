@@ -1047,6 +1047,64 @@ mod app {
         }
     }
 
+    fn warm_known_pipelines(
+        runtime: &Path,
+        game_dir: &Path,
+        cache: &Path,
+        data: &Path,
+        config: &Path,
+        root: &Path,
+    ) -> Result<String, String> {
+        let early = cache.join("shaders").join("pipelines").join("early-pipelines.txt");
+        let listed = match fs::read_to_string(&early) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok("Prewarm: ранний список ещё не создан; первый запуск соберёт его автоматически.".to_owned());
+            }
+            Err(error) => return Err(format!("Не удалось прочитать {}: {error}", early.display())),
+        };
+        if !listed.lines().any(|line| !line.trim().is_empty()) {
+            return Ok("Prewarm: нет ранее использованных pipeline; первый запуск соберёт список.".to_owned());
+        }
+
+        let mut command = Command::new(runtime);
+        command.arg("warm").arg("--used").arg("--jobs").arg("2")
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("VICTORY_CONFIG", config)
+            .env("VICTORY_GAME_DIR", game_dir)
+            .env("VICTORY_CACHE_DIR", cache)
+            .env("VICTORY_DATA_DIR", data)
+            .env("VICTORY_LOG", "info")
+            // Match the exact shader-translation capabilities of the runtime.
+            .env("VICTORY_HOST_MAX_WAVE", "64")
+            .env("VICTORY_HOST_MIN_WAVE", "32")
+            .env("VICTORY_HOST_RDNA", "1")
+            .env("VICTORY_EMULATE_MESH", "1");
+        let output = command.output().map_err(|error| {
+            format!("Не удалось запустить offline pipeline warmup: {error}")
+        })?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let report = stdout.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        if !output.status.success() {
+            return Err(format!(
+                "Offline pipeline warmup завершился с кодом {}. {} {}",
+                output.status.code().unwrap_or(-1),
+                report,
+                stderr.lines().last().unwrap_or("")
+            ));
+        }
+        Ok(if report.is_empty() {
+            "Prewarm: известные pipelines обработаны.".to_owned()
+        } else {
+            format!("Prewarm завершён: {report}")
+        })
+    }
+
     fn launch_game(state: &mut AppState) {
         flush_launcher_settings(state, true);
         if state.child.is_some() { return; }
@@ -1066,6 +1124,13 @@ mod app {
         }
         let (cache, data, logs, config) = match prepare_user_dirs() { Ok(v) => v, Err(e) => { error_box(state.hwnd, &e); return; } };
         if let Err(e) = write_config(&config, game_dir, &cache, &data) { error_box(state.hwnd, &e); return; }
+        let prewarm_note = match warm_known_pipelines(&runtime, game_dir, &cache, &data, &config, &state.root) {
+            Ok(note) => note,
+            Err(error) => {
+                append_log(state, &format!("Prewarm не выполнен, продолжаю обычный запуск: {error}"));
+                "Prewarm пропущен; оставшиеся PSO будут подготовлены во время загрузки.".to_owned()
+            }
+        };
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let stdout_path = logs.join(format!("run_{stamp}.log"));
         let stderr_path = logs.join(format!("run_{stamp}.err.log"));
@@ -1217,6 +1282,7 @@ mod app {
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
                 append_log(state, "Профиль производительности: optimized (scripts/play.ps1, не Safe).");
+                append_log(state, &prewarm_note);
                 append_log(state, "Renderer workers: VICTORY_THIN=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_RELAY=2.");
                 append_log(state, "Optimizations: JOIN_PARTS=8, UPLOAD_AHEAD=1, PORT_GUARD=1, PORT_JOURNAL=1, CARD_TOUCHED=1, CARD_COMPARE_EVERY=30.");
                 append_log(state, "D3D12 driver background shader/PSO work: disabled (VICTORY_D3D12_BACKGROUND=0). Set it to 1 to restore the driver default.");
