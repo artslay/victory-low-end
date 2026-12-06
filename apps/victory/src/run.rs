@@ -270,6 +270,29 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // Renderer port #2: patch the title's six descriptor-record stores
+        // before any title thread runs. Each site verifies its exact byte
+        // signature; unmatched builds keep the page-scan fallback.
+        #[cfg(windows)]
+        if victory_hle::port_descriptors::on() {
+            use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+            // SAFETY: the image stays mapped, nothing of it has run yet, and
+            // the marks storage is static for the lifetime of the process.
+            let done = unsafe {
+                apply(
+                    image.base(),
+                    size,
+                    victory_hle::port_descriptors::marks_address(),
+                    &SITES,
+                )
+            };
+            let patched = done.iter().filter(|site| **site == Hooked::Done).count();
+            println!(
+                "renderer port 2: {patched} of {} descriptor record stores patched",
+                SITES.len()
+            );
+            victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        }
         // Output-size patches may be skipped on an unknown title build. A requested render-scale patch is different:
         // never continue into title code if its exact instruction signature did not match.
         let render_scale_patch_failed = unsafe {
