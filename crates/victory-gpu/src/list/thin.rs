@@ -805,8 +805,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
+            // SAFETY: this recording is translated serially; the list stays
+            // alive until its stream has finished translating.
+            let uploads = unsafe { &mut (*list.cast_mut().cast::<List>()).uploads };
+            uploads.push(block);
             continue;
         }
         if op == EXTERNAL {
