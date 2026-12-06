@@ -280,20 +280,32 @@ fn spare_state() -> crate::draw::State {
     }
 }
 
-/// Returns a completed state to the bounded pool. Oversized states are dropped
-/// so a single unusual frame cannot pin unbounded system RAM.
+/// Returns completed states to the bounded pool with one lock per batch.
+/// Oversized states are dropped so a single unusual frame cannot pin
+/// unbounded system RAM.
 #[cfg(windows)]
-fn give_state(mut state: crate::draw::State) {
-    if !crate::draw::state_pool_on() {
+fn give_states(states: Vec<crate::draw::State>) {
+    if !crate::draw::state_pool_on() || states.is_empty() {
         return;
     }
-    state.clear_for_pool();
-    let bytes = state.pool_bytes();
-    if bytes == 0 || bytes > STATE_POOL_MAX.1 {
+    let mut ready = Vec::with_capacity(states.len());
+    for mut state in states {
+        state.clear_for_pool();
+        let bytes = state.pool_bytes();
+        if bytes != 0 && bytes <= STATE_POOL_MAX.1 {
+            ready.push((state, bytes));
+        }
+    }
+    if ready.is_empty() {
         return;
     }
     let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    if spare.0.len() < STATE_POOL_MAX.0 && spare.1.saturating_add(bytes) <= STATE_POOL_MAX.1 {
+    for (state, bytes) in ready {
+        if spare.0.len() >= STATE_POOL_MAX.0
+            || spare.1.saturating_add(bytes) > STATE_POOL_MAX.1
+        {
+            break;
+        }
         spare.1 += bytes;
         spare.0.push(state);
     }
@@ -395,25 +407,39 @@ fn closed_list() -> Option<crate::host::HostList> {
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut states = Vec::with_capacity(lists.len());
     if !pools() {
         for Detached { _uploads, _state, .. } in lists {
-            give_state(_state);
+            states.push(_state);
             drop(_uploads);
         }
+        give_states(states);
         return;
     }
+
+    // Snapshot the pool once, then prepare this landing without repeatedly
+    // acquiring SPARE_STATES/IDLE for every completed command list.
+    let (mut idle_count, mut idle_bytes) = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        (idle.0.len(), idle.1)
+    };
+    let mut to_idle = Vec::with_capacity(lists.len());
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        give_state(_state);
+        states.push(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
+        if !ran.contains(&i) || idle_count >= idle_most() {
+            if !ran.contains(&i) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            }
             continue;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes, and with the allocator pool its allocators go back too (the
-        // list stays closed; its next reset takes one). Without the pool its
-        // allocators stay, and it is closed here, not on the line's thread
-        // when it is taken ([`closed_list`]).
+
+        // As the title's reset does: give back the list's recording state
+        // and its allocators when the allocator pool is enabled.
         let closed = if host.park() {
             true
         } else {
@@ -425,10 +451,30 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             closed
         };
         let bytes = host.scratch_kept();
+        if idle_bytes.saturating_add(bytes) <= IDLE_MOST.1 {
+            idle_count += 1;
+            idle_bytes += bytes;
+            to_idle.push((host, bytes, closed));
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        }
+    }
+
+    give_states(states);
+    if !to_idle.is_empty() {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes, closed));
-            idle.1 += bytes;
+        for (host, bytes, closed) in to_idle {
+            // Another landing may have filled the pool after our snapshot.
+            if idle.0.len() < idle_most()
+                && idle.1.saturating_add(bytes) <= IDLE_MOST.1
+            {
+                idle.0.push(Idle(host, bytes, closed));
+                idle.1 += bytes;
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            }
         }
     }
 }
