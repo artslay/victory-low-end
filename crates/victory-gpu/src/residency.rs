@@ -1,8 +1,8 @@
 //! Host-memory admission for speculative texture work and reusable upload storage.
 //!
 //! From upstream (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a; the
-//! values of the last). Only with `VICTORY_RESIDENCY=1` ([`on`]): the memory
-//! of the system is then asked once a second; below 3 GiB of free RAM or 4 GiB
+//! values of the last). By default (`VICTORY_RESIDENCY=0` disables it), the system's memory
+//! is sampled once a second; below 3 GiB of free RAM or 4 GiB
 //! of commit (out again above 5 / 6) texture prefetch is limited to 64 MiB a
 //! frame and idle scratch and staging blocks are let go; below 1.5 GiB of
 //! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
@@ -16,10 +16,10 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 const MIB: u64 = 1 << 20;
 
-/// `VICTORY_RESIDENCY=1`: the memory budgets of this module (off by default).
+/// `VICTORY_RESIDENCY=0` disables the system-memory budgets (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_none_or(|v| v != "0"))
 }
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
@@ -131,7 +131,7 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// go without a VRAM keep-limit under host pressure.
 pub(crate) fn staging_limits_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_LIMITS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_LIMITS").is_none_or(|v| v != "0"))
 }
 
 /// Telemetry for `VICTORY_STAGING_LIMITS=1`: `[growth_blocked, blocks_trimmed, bytes_trimmed]`.

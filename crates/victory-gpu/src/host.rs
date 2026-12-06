@@ -703,6 +703,7 @@ fn sweep() {
         crate::texback::trim_spare();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::heaps::trim(if crate::residency::pressured() || crate::residency::critical_commit() { 0 } else { 1 });
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -12465,6 +12466,16 @@ impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        if let Some(buffer) = crate::heaps::buffer(
+            &self.device,
+            crate::heaps::Kind::ReadBack,
+            size,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_FLAGS(0),
+            false,
+        ) {
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -12537,6 +12548,27 @@ impl Host {
         let mut data = std::ptr::null_mut();
         let direct = upload_resident();
         let flags = if direct { D3D12_HEAP_FLAG_NONE } else { not_resident() };
+        if let Some(buffer) = crate::heaps::buffer(
+            &self.device,
+            crate::heaps::Kind::Upload,
+            size,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_FLAGS(0),
+            !direct,
+        ) {
+            let mut pooled_data = std::ptr::null_mut();
+            // SAFETY: the placed upload buffer is live and is mapped for CPU writes.
+            match unsafe { buffer.Map(0, None, Some(&mut pooled_data)) } {
+                Ok(()) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::book::made(&buffer, || "a pooled upload buffer".into());
+                    return Some((buffer, pooled_data.cast()));
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, size, "could not map a pooled upload buffer; using a committed buffer");
+                }
+            }
+        }
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
@@ -13755,6 +13787,27 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         let flags = if explicit_resident { not_resident() } else { D3D12_HEAP_FLAG_NONE };
+        if let Some(buffer) = crate::heaps::buffer(
+            &self.device,
+            crate::heaps::Kind::Shared,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            explicit_resident,
+        ) {
+            let mut pooled_data = std::ptr::null_mut();
+            // SAFETY: the placed write-back buffer is live and is mapped for CPU access.
+            match unsafe { buffer.Map(0, None, Some(&mut pooled_data)) } {
+                Ok(()) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::book::made(&buffer, || "a pooled shared buffer".into());
+                    return Some((buffer, pooled_data.cast()));
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, size, "could not map a pooled shared buffer; using a committed buffer");
+                }
+            }
+        }
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device

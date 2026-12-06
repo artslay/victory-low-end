@@ -152,6 +152,9 @@ pub(crate) fn log(_frames: f64) {
     let panel_forget = crate::host::panel_forgotten_stats();
     // [13] port_descriptors.rs Box::leak bytes
     let port_leak = crate::port_descriptors::leaked_stats();
+    // [14] reusable UPLOAD / READBACK / CUSTOM L0 heaps for system RAM.
+    let (sys_heap_blocks, sys_heap_bytes, sys_heap_used, sys_heap_made, sys_heap_returned, sys_heap_pinned, sys_heap_released) =
+        crate::heaps::ram_census_stats();
 
     // cool_fox VRAM switches
     let drop_mips_saved = crate::resource::dropped_mip_saved_bytes();
@@ -178,7 +181,8 @@ pub(crate) fn log(_frames: f64) {
          [12]panel_forget={}({:.2}MB) \
          [13]port_desc_leak={}({:.2}MB) | \
          vram_sw: drop_mips_saved={:.0}MB compact_freed={:.0}MB(blks={},moved={:.0}MB) \
-         card_over_line={:.0}MB stage_lim_trim={:.0}MB(blks={},grow_blk={})",
+         card_over_line={:.0}MB stage_lim_trim={:.0}MB(blks={},grow_blk={}) \
+         [14]sysheap={:.0}/{:.0}MB(blocks={},made={},returned={},pinned={:.0}MB,released={})",
         mb(proc_priv),
         mb(proc_ws),
         mb(vram_used),
@@ -244,6 +248,13 @@ pub(crate) fn log(_frames: f64) {
         mb(stage_lim[2]),
         stage_lim[1],
         stage_lim[0],
+        mb(sys_heap_used),
+        mb(sys_heap_bytes),
+        sys_heap_blocks,
+        sys_heap_made,
+        sys_heap_returned,
+        mb(sys_heap_pinned),
+        sys_heap_released,
     );
 }
 

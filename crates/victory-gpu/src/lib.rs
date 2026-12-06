@@ -55,6 +55,8 @@ mod book;
 #[cfg(windows)]
 mod ledger;
 #[cfg(windows)]
+mod heaps;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod igpu_fg;
