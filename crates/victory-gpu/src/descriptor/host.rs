@@ -2396,18 +2396,6 @@ impl HostHeap {
         self.strides.as_ref().map(|s| s.1)
     }
 
-    /// Enters `word` ([`slot_word`]) for the dynamic slot `index` in the table
-    /// of element strides, with `VICTORY_TABLE_SLOT_WORDS=1`: a program asks
-    /// it whether a typed view it reads through a table (which the host copies
-    /// into dynamic slots) is of an integer format. The face network's tables
-    /// are all made so; without their words its 16-bit integers were read as
-    /// halves and no face moved (Drumroll 9577fe7 + 1a41ae0).
-    ///
-    /// Everything that makes a dynamic slot enters its word, 0 for what is no
-    /// typed buffer view, so a slot never shows the word of what it held
-    /// before. The title's slots have theirs from `note_buffer` whatever the
-    /// switch, and are left alone here.
-    #[inline]
     /// Writes a stride-table word only when its value changed. The mapping
     /// is write-combined; avoiding redundant stores also avoids their WC flush.
     #[inline]
@@ -2425,6 +2413,18 @@ impl HostHeap {
         }
     }
 
+    /// Enters `word` ([`slot_word`]) for the dynamic slot `index` in the table
+    /// of element strides, with `VICTORY_TABLE_SLOT_WORDS=1`: a program asks
+    /// it whether a typed view it reads through a table (which the host copies
+    /// into dynamic slots) is of an integer format. The face network's tables
+    /// are all made so; without their words its 16-bit integers were read as
+    /// halves and no face moved (Drumroll 9577fe7 + 1a41ae0).
+    ///
+    /// Everything that makes a dynamic slot enters its word, 0 for what is no
+    /// typed buffer view, so a slot never shows the word of what it held
+    /// before. The title's slots have theirs from `note_buffer` whatever the
+    /// switch, and are left alone here.
+    #[inline]
     fn table_word(&self, index: u32, word: u32) {
         if index < self.count || !victory_shader::emit::table_slot_words() {
             return;
