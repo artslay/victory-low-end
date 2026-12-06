@@ -810,7 +810,7 @@ pub(crate) fn queue_listed(p: &Arc<Pending>) {
 /// after the catalogue is queued and the queue has remained empty for 3 s.
 fn start_progress_reporting() {
     static STARTED: OnceLock<bool> = OnceLock::new();
-    *STARTED.get_or_init(|| {
+    let _ = STARTED.get_or_init(|| {
         let spawned = std::thread::Builder::new()
             .name("victory-pipeline-progress".into())
             .spawn(|| {
