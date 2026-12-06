@@ -285,6 +285,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
             spare.push((
                 VecDeque::with_capacity(2 * VOICE_SAMPLES),
                 Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+                Vec::with_capacity(4096),
             ));
         }
     }
@@ -394,23 +395,25 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK);
 
 /// Buffers of disabled XMA voices, reused by the next voices enabled.
-static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<i16>)>> = Mutex::new(Vec::new());
+static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<i16>, Vec<u8>)>> = Mutex::new(Vec::new());
 
-fn take_buffers() -> (VecDeque<i16>, Vec<i16>) {
+fn take_buffers() -> (VecDeque<i16>, Vec<i16>, Vec<u8>) {
     lock(&BUFFERS).pop().unwrap_or_else(|| {
         (
             VecDeque::with_capacity(2 * VOICE_SAMPLES),
             Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+            Vec::with_capacity(4096),
         )
     })
 }
 
-fn give_buffers(mut pcm: VecDeque<i16>, mut scratch: Vec<i16>) {
+fn give_buffers(mut pcm: VecDeque<i16>, mut scratch: Vec<i16>, mut frame: Vec<u8>) {
     pcm.clear();
     scratch.clear();
+    frame.clear();
     let mut spare = lock(&BUFFERS);
     if spare.len() < spare.capacity() {
-        spare.push((pcm, scratch));
+        spare.push((pcm, scratch, frame));
     }
 }
 
@@ -422,6 +425,8 @@ struct Voice {
     pcm: VecDeque<i16>,
     /// Reused decode/flush buffer to avoid allocating a new PCM Vec for every frame.
     scratch: Vec<i16>,
+    /// Reused XMA compressed-frame bytes.
+    frame: Vec<u8>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -526,16 +531,18 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
-        let (mut pcm, mut scratch) = match slot.take() {
-            Some(old) => (old.pcm, old.scratch),
+        let (mut pcm, mut scratch, mut frame) = match slot.take() {
+            Some(old) => (old.pcm, old.scratch, old.frame),
             None => take_buffers(),
         };
         pcm.clear();
         scratch.clear();
+        frame.clear();
         *slot = Some(Voice {
             decoder: None,
             pcm,
             scratch,
+            frame,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -581,7 +588,7 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
-        give_buffers(voice.pcm, voice.scratch);
+        give_buffers(voice.pcm, voice.scratch, voice.frame);
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -723,7 +730,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -736,7 +743,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let decoder = voice.decoder.as_mut().expect("XMA decoder initialized");
     voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
+    if let Err(e) = decoder.decode(&voice.frame, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -1102,13 +1109,14 @@ mod tests {
 
     #[test]
     fn disabled_xma_buffers_are_reused_with_capacity() {
-        let (pcm, scratch) = take_buffers();
-        let capacities = (pcm.capacity(), scratch.capacity());
-        give_buffers(pcm, scratch);
-        let (pcm, scratch) = take_buffers();
+        let (pcm, scratch, frame) = take_buffers();
+        let capacities = (pcm.capacity(), scratch.capacity(), frame.capacity());
+        give_buffers(pcm, scratch, frame);
+        let (pcm, scratch, frame) = take_buffers();
         assert!(pcm.capacity() >= capacities.0);
         assert!(scratch.capacity() >= capacities.1);
-        give_buffers(pcm, scratch);
+        assert!(frame.capacity() >= capacities.2);
+        give_buffers(pcm, scratch, frame);
     }
 
     /// The context arrays and the heap exist once per process: tests that
