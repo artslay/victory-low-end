@@ -443,6 +443,13 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys())
         };
+        let holding_pipelines = victory_gpu::pipeline::holding_input();
+        let pads = if holding_pipelines {
+            pads.map(|pad| pad.map(|_| PadState::default()))
+        } else {
+            pads
+        };
+        let keys = if holding_pipelines { Vec::new() } else { keys };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
         self.deliver(events);
     }
