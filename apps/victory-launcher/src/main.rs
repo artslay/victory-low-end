@@ -1084,6 +1084,7 @@ mod app {
             .env("VICTORY_HOST_MIN_WAVE", "32")
             .env("VICTORY_HOST_RDNA", "1")
             .env("VICTORY_EMULATE_MESH", "1")
+            .env("VICTORY_HEAP_FIRST_LANE", "0")
             .env("VICTORY_D3D12_BACKGROUND", "0");
         if let Some(agility) = std::env::var_os("VICTORY_AGILITY") {
             command.env("VICTORY_AGILITY", agility);
