@@ -2565,24 +2565,34 @@ mod tests {
         let mut l = lanes(100);
         l.lanes.insert(0, Lane::new(1, 64));
         l.lanes.insert(1, Lane::new(1, 64));
+        l.lanes.insert(2, Lane::new(1, 64));
+        // First give lane 0 a higher clock, so its request would normally
+        // lose to lane 1 even though lane 0 will have the lower clock later.
+        read(&mut l, 0, 0, 1000);
+        l.submit(0, false);
+        let warm = l.start().unwrap();
+        assert_eq!(warm.lane, 0);
+        l.finish(&warm, Ok(()));
+        assert!(l.lanes.get(&0).unwrap().clock > l.lanes.get(&1).unwrap().clock);
+
         // Hold 40 bytes so only 60 remain.
         read(&mut l, 2, ZLIB, 40);
         l.submit(2, false);
         let held = l.start().unwrap();
         assert_eq!((held.lane, held.staging), (2, 40));
 
-        // Lane 0 has the least virtual time but its 80-byte head read does
-        // not fit. Lane 1's 40-byte read fits and must start instead.
-        read(&mut l, 0, ZLIB, 80);
-        read(&mut l, 1, ZLIB, 40);
-        l.submit(0, false);
+        // Lane 1 now has the least clock but its 80-byte head read does not
+        // fit. Lane 0's 40-byte read fits and must start instead.
+        read(&mut l, 1, ZLIB, 80);
+        read(&mut l, 0, ZLIB, 40);
         l.submit(1, false);
+        l.submit(0, false);
         let next = l.start().expect("a fitting lane should bypass the blocked lane");
-        assert_eq!((next.lane, next.staging), (1, 40));
+        assert_eq!((next.lane, next.staging), (0, 40));
         l.finish(&held, Ok(()));
         l.finish(&next, Ok(()));
         let large = l.start().expect("the large request runs after space is freed");
-        assert_eq!((large.lane, large.staging), (0, 80));
+        assert_eq!((large.lane, large.staging), (1, 80));
     }
 
     #[test]
