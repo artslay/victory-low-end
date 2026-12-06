@@ -104,6 +104,10 @@ pub(crate) enum C {
     /// for the parts of lists cut at waits) and the nanoseconds that took.
     HostLists,
     HostListNs,
+    /// Host lists not retained after landing: submissions that did not run.
+    HostListsNotRun,
+    /// Host lists discarded because the bounded idle pool was full.
+    HostListsOver,
     /// Parts of held submissions that ran while the part behind them could
     /// have run with them (its waits were met already).
     PartsTogether,
@@ -1373,7 +1377,7 @@ pub(crate) fn log(frames: f64) {
          all threads; what shaders wrote: {:.1} ms finding {:.0} pieces that differ, {:.1} ms \
          putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
          submissions run at the present with their waits not met; waits for memory values: \
-         {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms; {:.0} parts of held submissions \
+         {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms (not run {:.0}, over pool {:.0}); {:.0} parts of held submissions \
          ran alone that the next part could have run with",
         ms(c[C::UntilRecordUs as usize]),
         ms(c[C::UntilSubmitUs as usize]),
@@ -1389,6 +1393,8 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitCheckNs as usize] / 1e6,
         c[C::HostLists as usize],
         c[C::HostListNs as usize] / 1e6,
+        c[C::HostListsNotRun as usize],
+        c[C::HostListsOver as usize],
         c[C::PartsTogether as usize],
     );
     // What is copied whole, largest first: memory nobody tells us about.
