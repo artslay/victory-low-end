@@ -520,12 +520,6 @@ pub(crate) fn progress() -> (u64, u64, u64) {
     make::progress()
 }
 
-/// Detailed batch identity and source information for the in-game progress UI.
-#[cfg(windows)]
-pub(crate) fn progress_state() -> make::ProgressState {
-    make::progress_state()
-}
-
 /// Whether the title's initial pipeline batch is holding menu input.
 pub fn holding_input() -> bool {
     #[cfg(windows)]
