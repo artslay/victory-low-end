@@ -63,7 +63,7 @@ pub struct Marks {
 }
 
 const _: () = {
-    assert!(size_of::<Marks>() == 32);
+    assert!(std::mem::size_of::<Marks>() == 32);
     assert!(std::mem::align_of::<Marks>() == 8);
     // descriptor_sites' x64 stubs address these fields by fixed offsets.
     assert!(std::mem::offset_of!(Marks, start) == 0);
