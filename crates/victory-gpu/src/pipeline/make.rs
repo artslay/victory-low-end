@@ -729,21 +729,37 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+thread_local! {
+    /// Per-thread fallback for `VICTORY_PIPELINE_WAIT_SHARED=0`.
+    static LOCAL_SPENT: std::cell::RefCell<[(u64, Duration); 3]> =
+        const { std::cell::RefCell::new([(u64::MAX, Duration::ZERO); 3]) };
+}
+
 /// Runs a wait with the frame's remaining budget, accounting actual elapsed
 /// time after the wait rather than reserving the entire remainder while a
-/// recording thread sleeps. Each pipeline class owns its own `SPENT` slot.
+/// recording thread sleeps. Shared mode accounts across threads; the explicit
+/// opt-out retains independent per-thread budgets.
 fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
+    slot: usize,
     budget: Duration,
     frame: u64,
+    shared: bool,
     f: impl FnOnce(Duration),
 ) {
-    let left = {
+    let left = if shared {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
         budget.saturating_sub(spent.1)
+    } else {
+        LOCAL_SPENT.with_borrow_mut(|spent| {
+            if spent[slot].0 != frame {
+                spent[slot] = (frame, Duration::ZERO);
+            }
+            budget.saturating_sub(spent[slot].1)
+        })
     };
     if left.is_zero() {
         return;
@@ -751,12 +767,18 @@ fn run_with_frame_budget(
     let started = Instant::now();
     f(left);
     let waited = started.elapsed();
-    {
+    if shared {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
             spent.1 = spent.1.saturating_add(waited);
         }
+    } else {
+        LOCAL_SPENT.with_borrow_mut(|spent| {
+            if spent[slot].0 == frame {
+                spent[slot].1 = spent[slot].1.saturating_add(waited);
+            }
+        });
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, waited.as_micros() as u64);
@@ -793,7 +815,7 @@ fn wait(p: &Arc<Pending>, frame: u64) {
     static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
     let spent_of = &SPENT[slot];
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
-    run_with_frame_budget(spent_of, budget, frame, |left| {
+    run_with_frame_budget(spent_of, slot, budget, frame, shared_budget(), |left| {
         let started = Instant::now();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
