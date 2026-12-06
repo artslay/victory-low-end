@@ -1282,6 +1282,7 @@ float4 warp_same_ps(V v) : SV_Target {
 "#;
 
 fn compile_hlsl(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    let _compile_progress = crate::pipeline::external_compile_job("igpu_fg.rs compile_hlsl internal shader/PSO");
     // Explicit D3DCOMPILE_OPTIMIZATION_LEVEL1 (0) keeps FXC compile times well under 0.5 s
     // while maintaining full GPU performance alongside `[loop]` outer search bounds.
     const D3DCOMPILE_OPTIMIZATION_LEVEL1: u32 = 0;
@@ -2094,6 +2095,7 @@ fn create_pso_with_vs(
     ps_entry: PCSTR,
     rtv_format: DXGI_FORMAT,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let _compile_progress = crate::pipeline::external_compile_job("igpu_fg.rs create_pso_with_vs internal shader/PSO");
     let ps = compile_hlsl(source, name, ps_entry, s!("ps_5_1"))?;
     // SAFETY: valid compiled DXBC blobs, root signature, and device.
     unsafe {
@@ -4951,6 +4953,7 @@ mod tests {
 
     #[test]
     fn flow_and_warp_shaders_compile() {
+        let _compile_progress = crate::pipeline::external_compile_job("igpu_fg.rs flow_and_warp_shaders_compile internal shader/PSO");
         let cases: &[(&str, &str, PCSTR, PCSTR, PCSTR)] = &[
             ("orig_flow_vs", FLOW_HLSL, s!("igpu_flow"), s!("vs"), s!("vs_5_1")),
             ("orig_flow_ps", FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), s!("ps_5_1")),
