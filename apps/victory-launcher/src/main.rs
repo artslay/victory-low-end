@@ -1040,6 +1040,17 @@ mod app {
         Ok((game, game_dir))
     }
 
+    fn kill_process_tree(child: &mut Child) {
+        let pid = child.id().to_string();
+        // The warm command launches its own worker processes. Kill the whole
+        // tree when the launcher closes, not only the parent process.
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &pid, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = child.kill();
+    }
+
     fn precompile_shaders(state: &mut AppState) {
         flush_launcher_settings(state, true);
         if state.shader_child.is_some() { return; }
@@ -1608,7 +1619,7 @@ mod app {
             WM_DESTROY => {
                 if let Some(child) = state.child.as_mut() { let _ = child.kill(); }
                 if let Some(child) = state.shader_child.as_mut() { let _ = child.kill(); }
-                if let Some(child) = state.warm_child.as_mut() { let _ = child.kill(); }
+                if let Some(child) = state.warm_child.as_mut() { kill_process_tree(child); }
                 unsafe { KillTimer(hwnd, 1); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(pointer)); PostQuitMessage(0); }
                 0
             }
