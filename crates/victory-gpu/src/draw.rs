@@ -3132,8 +3132,7 @@ impl State {
                         once!("draw: shader requires title-memory directory, but it is unavailable");
                         return false;
                     };
-                    {
-                        match target {
+                    match target {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             BindTarget::Immediate { dst_compute } => {
@@ -3166,7 +3165,6 @@ impl State {
                                 });
                             }
                         }
-                    }
                     }
                     continue;
                 }
