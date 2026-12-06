@@ -2,7 +2,7 @@
 param(
     [string]$Branch = 'main',
     [string]$ArchiveName = 'VIctory-Windows-x64.zip',
-    [string]$AgilityVersion = '1.619.6',
+    [string]$AgilityVersion = '1.620.2',
     [switch]$SkipGitPull
 )
 
@@ -78,8 +78,8 @@ try {
         [IO.Path]::GetExtension($ArchiveName) -ine '.zip') {
         throw 'ArchiveName must be a ZIP file name without a directory.'
     }
-    if ($AgilityVersion -notmatch '^1\.619\.\d+$') {
-        throw "AgilityVersion must be 1.619.x because apps/victory exports D3D12SDKVersion=619. Supplied: $AgilityVersion"
+    if ($AgilityVersion -notmatch '^1\.620\.\d+$') {
+        throw "AgilityVersion must be 1.620.x because apps/victory exports D3D12SDKVersion=620. Supplied: $AgilityVersion"
     }
 
     foreach ($tool in @('git', 'rustup', 'cargo', 'curl.exe')) {
