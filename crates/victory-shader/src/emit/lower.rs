@@ -16312,6 +16312,51 @@ mod tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     #[test]
+    fn divergent_plain_and_atomic_lds_writes_are_refused() {
+        // A divergent region containing a plain ds_write and an atomic LDS
+        // write is unsafe even without a read in that region: the two wave
+        // halves may race on the same dword using different write semantics.
+        let words = [
+            0xBF06_0001, // s_cmp_eq_u32 s1, 0
+            0xBF84_0000, // s_cbranch_scc0 -> alternative
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            0xD8D8_0000,
+            0x0000_0100, // ds_add_u32 v0, v1
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![root(RootType::Constants, 0, 0), root(RootType::Constants, 1, 1)],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | 4 << 1,
+                threads: [128, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let result = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        assert!(result.is_err(), "mixed plain/atomic LDS writes must be refused");
+    }
+
+    #[test]
     fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {
         use crate::ir::Reg;
         for shift in 0..=64u32 {
