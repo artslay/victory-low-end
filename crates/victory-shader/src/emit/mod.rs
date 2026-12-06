@@ -120,10 +120,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    barycentrics_supported, emulate_mesh, hdr_clamp, host_min_wave, host_settings,
+    barycentrics_supported, emulate_mesh, hdr_clamp, heap_first_lane, host_min_wave, host_settings,
     mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, pascal_bary_on,
-    set_barycentrics_supported, set_emulate_mesh, set_host_max_wave, set_host_min_wave,
-    set_host_rdna, set_thread_max_wave, table_slot_words,
+    set_barycentrics_supported, set_emulate_mesh, set_host_amd, set_host_max_wave,
+    set_host_min_wave, set_host_rdna, set_thread_max_wave, table_slot_words,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
