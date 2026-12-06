@@ -921,31 +921,61 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Starts the next read from the least-served priority class. If its
+    /// oldest lane cannot fit in the remaining staging space, try the next
+    /// eligible lane of the same class instead of blocking every worker.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let staging_room = |staged: u64, budget: u64, need: u64| {
+            staged == 0 || staged.saturating_add(need) <= budget
+        };
+        let class = self
+            .lanes
+            .values()
+            .filter(|lane| !lane.reads.is_empty())
+            .map(|lane| (self.clock[lane.class], lane.class))
+            .min()
+            .map(|(_, class)| class)?;
         let oldest = self.oldest;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| {
-                let first = l.reads.front()?.0;
-                Some(if oldest { (first, 0, id) } else { (l.clock, first, id) })
+        let mut candidate = self
+            .lanes
+            .iter()
+            .filter(|(_, lane)| lane.class == class && !lane.reads.is_empty())
+            .filter_map(|(&id, lane)| {
+                let (seq, read) = lane.reads.front()?;
+                let need = staging_bytes(&read.request);
+                staging_room(self.staged, self.staging, need)
+                    .then_some((if oldest { (seq, 0, id) } else { (lane.clock, seq, id) }, id))
             })
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
+            .min()
+            .map(|(_, id)| id);
+
+        // A request bigger than the whole staging buffer is still allowed to
+        // run alone, matching the original oversized-request rule.
+        if candidate.is_none() && self.staged == 0 {
+            candidate = self
+                .lanes
+                .iter()
+                .filter(|(_, lane)| lane.class == class && !lane.reads.is_empty())
+                .filter_map(|(&id, lane)| {
+                    let seq = lane.reads.front()?.0;
+                    Some((if oldest { (seq, 0, id) } else { (lane.clock, seq, id) }, id))
+                })
+                .min()
+                .map(|(_, id)| id);
         }
-        lane.reads.pop_front();
+
+        let Some(id) = candidate else {
+            if self.lanes.values().any(|lane| !lane.reads.is_empty()) {
+                self.starved = true;
+                self.refused += 1;
+            }
+            return None;
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
-        self.staged += staging;
+        self.staged = self.staged.saturating_add(staging);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
