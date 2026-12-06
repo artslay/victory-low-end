@@ -1055,7 +1055,7 @@ mod app {
         config: &Path,
         root: &Path,
     ) -> Result<String, String> {
-        let early = cache.join("shaders").join("pipelines").join("early-pipelines.txt");
+        let early = cache.join("pipelines").join("early-pipelines.txt");
         let listed = match fs::read_to_string(&early) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
