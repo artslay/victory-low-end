@@ -117,11 +117,11 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Upload>>,
+    uploads: Vec<Upload>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
-    state: std::sync::Mutex<crate::draw::State>,
+    state: crate::draw::State,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     #[cfg(windows)]
@@ -150,12 +150,19 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 #[cfg(windows)]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    if this.is_null() {
+        return;
+    }
+    let ptr = this.cast_mut().cast::<List>();
+    // SAFETY: D3D12 command lists are recorded by one thread at a time.
+    // The host and state are disjoint fields; this list is not submitted
+    // while the current recording call is in progress.
+    let Some(list) = (unsafe { (*ptr).host.as_ref() }) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    // SAFETY: disjoint from host, under the single-recording-thread invariant.
+    let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
+    f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -196,9 +203,16 @@ pub(crate) fn tables_done(lists: &[This]) {
                 continue;
             }
             // SAFETY: the title passes our lists.
-            let list = unsafe { &*this.cast::<List>() };
-            if list.earlier.is_empty() {
-                list.state.lock().unwrap_or_else(|e| e.into_inner()).drain_tables(&mut released);
+            let ptr = this.cast_mut().cast::<List>();
+            // SAFETY: the submitted list is closed; these fields are disjoint.
+            let (earlier_empty, state) = unsafe {
+                (
+                    (*ptr).earlier.is_empty(),
+                    &mut *std::ptr::addr_of_mut!((*ptr).state),
+                )
+            };
+            if earlier_empty {
+                state.drain_tables(&mut released);
             }
         }
         crate::descriptor::release_dynamic_batch(&released, false);
@@ -209,9 +223,16 @@ pub(crate) fn tables_done(lists: &[This]) {
             continue;
         }
         // SAFETY: the title passes our lists.
-        let list = unsafe { &*this.cast::<List>() };
-        if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+        let ptr = this.cast_mut().cast::<List>();
+        // SAFETY: the submitted list is closed; these fields are disjoint.
+        let (earlier_empty, state) = unsafe {
+            (
+                (*ptr).earlier.is_empty(),
+                &mut *std::ptr::addr_of_mut!((*ptr).state),
+            )
+        };
+        if earlier_empty {
+            state.tables_done();
         }
     }
 }
@@ -529,10 +550,7 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .flush_emu_batch(host);
+        list.state.flush_emu_batch(host);
     }
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -545,10 +563,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.replay(host);
     }
 }
 
@@ -634,9 +649,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut list.uploads);
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut list.state, spare);
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -718,11 +733,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = taken else {
                 continue;
             };
-            let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            let uploads = std::mem::take(&mut (*list).uploads);
             let spare = spare_state();
-            let state =
-                std::mem::replace(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+            let state = std::mem::replace(&mut (*list).state, spare);
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -848,7 +861,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         state: {
             let mut state = spare_state();
             state.reset(pipeline);
-            std::sync::Mutex::new(state)
+            state
         },
         #[cfg(windows)]
         earlier: Vec::new(),
@@ -906,22 +919,22 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         .unwrap_or_else(|e| e.into_inner())
         .retain(|&(list, _)| list != this as usize);
     // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    // The parts of a recording that was cut and never submitted go with it
-    // (a submission takes the parts it runs).
-    #[cfg(windows)]
+    // The title can reset a list only after its prior submission has run.
+    // No thread records into the list during Reset.
     {
-        // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
+        // SAFETY: the title passes one of our lists, idle for its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
-        if list.host.is_none()
-            && let Some(fresh) = closed_list()
+        list.uploads.clear();
+        // The parts of a recording that was cut and never submitted go with it.
+        #[cfg(windows)]
         {
-            list.host = Some(fresh);
+            list.earlier.clear();
+        list.gate.clear();
+            if list.host.is_none()
+                && let Some(fresh) = closed_list()
+            {
+                list.host = Some(fresh);
+            }
         }
     }
     #[cfg(windows)]
@@ -1991,9 +2004,9 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let start = block.start();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    // SAFETY: the title records a command list from one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.uploads.push(block);
     at
 }
 
@@ -2779,10 +2792,7 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         };
         if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .flush_emu_batch(host);
+        list.state.flush_emu_batch(host);
     }
     current.close();
         if let Some(done) = list.host.replace(fresh) {
@@ -2792,10 +2802,7 @@ fn value_written(this: This, address: u64, value: u64) {
             list.earlier.push(Part { waits, host: done });
         }
         if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+            list.state.replay(host);
         }
     }
     #[cfg(not(windows))]
@@ -2982,7 +2989,7 @@ mod tests {
         assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
-        assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());
+        assert!(unsafe { &(*list.cast::<List>()).uploads }.is_empty());
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
