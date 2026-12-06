@@ -1139,6 +1139,9 @@ mod app {
             .env("VICTORY_CARD_AWAKE", "0")
             .env("VICTORY_SHOW_AFTER", "1")
             .env("VICTORY_PORT_CONSTANTS", "0")
+            // Keep D3D12 driver-side background PSO/shader work from competing
+            // with the title's CPU command preparation during gameplay.
+            .env("VICTORY_D3D12_BACKGROUND", "0")
             // Spend the 8 GB card's limited 256 MiB buffer-copy budget on
             // sizeable shader-written buffers instead of many tiny ones.
             .env("VICTORY_CARD_BUFFERS_MIN_MB", "1")
@@ -1213,6 +1216,7 @@ mod app {
                 append_log(state, "Профиль производительности: optimized (scripts/play.ps1, не Safe).");
                 append_log(state, "Renderer workers: VICTORY_THIN=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_RELAY=2.");
                 append_log(state, "Optimizations: JOIN_PARTS=8, UPLOAD_AHEAD=1, PORT_GUARD=1, PORT_JOURNAL=1, CARD_TOUCHED=1, CARD_COMPARE_EVERY=30.");
+                append_log(state, "D3D12 driver background shader/PSO work: disabled (VICTORY_D3D12_BACKGROUND=0). Set it to 1 to restore the driver default.");
                 append_log(state, "VRAM buffer policy: shader-written title buffers >=1 MiB are preferred for GPU-side tracking (VICTORY_CARD_BUFFERS_MIN_MB=1).");
                 if use_fsr {
                     append_log(state, &format!("Апскейлер: AMD FidelityFX FSR через host bridge (VICTORY_FSR_PC=1, VICTORY_UPSCALER=7)."));
