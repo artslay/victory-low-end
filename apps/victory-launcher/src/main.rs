@@ -1151,7 +1151,8 @@ mod app {
 
     fn launch_game(state: &mut AppState) {
         flush_launcher_settings(state, true);
-        if state.child.is_some() { return; }
+        if state.child.is_some() || state.warm_child.is_some() { return; }
+        let resume_after_warm = std::mem::replace(&mut state.warm_resume, false);
         if state.shader_child.is_some() {
             error_box(state.hwnd, "Дождитесь завершения компиляции шейдеров перед запуском игры.");
             return;
@@ -1168,19 +1169,6 @@ mod app {
         }
         let (cache, data, logs, config) = match prepare_user_dirs() { Ok(v) => v, Err(e) => { error_box(state.hwnd, &e); return; } };
         if let Err(e) = write_config(&config, game_dir, &cache, &data) { error_box(state.hwnd, &e); return; }
-        let prewarm_note = match warm_known_pipelines(&runtime, game_dir, &cache, &data, &config, &state.root) {
-            Ok(note) => note,
-            Err(error) => {
-                append_log(state, &format!("Prewarm не выполнен, продолжаю обычный запуск: {error}"));
-                "Prewarm пропущен; оставшиеся PSO будут подготовлены во время загрузки.".to_owned()
-            }
-        };
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let stdout_path = logs.join(format!("run_{stamp}.log"));
-        let stderr_path = logs.join(format!("run_{stamp}.err.log"));
-        let stdout = match File::create(&stdout_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stdout_path.display())); return; } };
-        let stderr = match File::create(&stderr_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stderr_path.display())); return; } };
-
         let display_mode = combo_text(state.output_combo);
         let render_scale_mode = combo_index(state.render_scale_combo);
         let framegen_mode = combo_index(state.framegen_combo);
@@ -1208,6 +1196,43 @@ mod app {
         } else {
             None
         };
+
+        let prewarm_note = if resume_after_warm {
+            "Prewarm завершён; запускаю игру.".to_owned()
+        } else {
+            match spawn_known_pipeline_warm(&runtime, game_dir, &cache, &data, &config, &logs, &state.root) {
+                Ok(Some((child, reader, log_path))) => {
+                    let pid = child.id();
+                    state.warm_child = Some(child);
+                    state.warm_log_reader = Some(reader);
+                    state.warm_log_pending.clear();
+                    state.warm_log_path = Some(log_path.clone());
+                    set_shader_progress(state, true);
+                    set_text(state.status, &format!("Предварительная компиляция pipeline (PID {pid})"));
+                    append_log(state, "До запуска игры компилирую все ранее сохранённые title pipelines.");
+                    append_log(state, "Ранние PSO обрабатываются первыми; новые для первого запуска останутся runtime fallback.");
+                    append_log(state, &format!("Журнал prewarm: {}", log_path.display()));
+                    unsafe {
+                        EnableWindow(state.launch_button, 0);
+                        EnableWindow(state.precompile_button, 0);
+                    }
+                    return;
+                }
+                Ok(None) => {
+                    "Prewarm пропущен: база title pipelines пока пуста; первый запуск сформирует её.".to_owned()
+                }
+                Err(error) => {
+                    append_log(state, &format!("Prewarm не запущен, продолжаю обычный запуск: {error}"));
+                    "Prewarm не выполнен; новые PSO будут подготовлены во время загрузки.".to_owned()
+                }
+            }
+        };
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let stdout_path = logs.join(format!("run_{stamp}.log"));
+        let stderr_path = logs.join(format!("run_{stamp}.err.log"));
+        let stdout = match File::create(&stdout_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stdout_path.display())); return; } };
+        let stderr = match File::create(&stderr_path) { Ok(f) => f, Err(e) => { error_box(state.hwnd, &format!("{}: {e}", stderr_path.display())); return; } };
 
         let keep_amd_glass_prepass = std::env::var_os("VICTORY_AMD_GLASS_PREPASS")
             .is_some_and(|value| value.to_string_lossy() == "1");
