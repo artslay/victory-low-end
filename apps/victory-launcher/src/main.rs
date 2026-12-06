@@ -1121,7 +1121,36 @@ mod app {
             .env("VICTORY_MEMORY_CARD_MB", "512")
             .env("VICTORY_COMPILER_GUARD", "1")
             .env("VICTORY_DISPLAY_MODE", &display_mode)
-            .env("VICTORY_OUTPUT", &display_mode);
+            .env("VICTORY_OUTPUT", &display_mode)
+            // Match the optimized non-Safe profile from scripts/play.ps1.
+            // Keep the launcher's selected resolution, upscaler and memory
+            // budget above; only install the renderer's performance switches.
+            .env("VICTORY_TEXTURE_NO_WAIT", "1")
+            .env("VICTORY_RELAY", "2")
+            .env("VICTORY_WIDE_BACK", "1")
+            .env("VICTORY_CARD_REHASH_RUNS", "1")
+            .env("VICTORY_JOIN_COPIES", "1")
+            .env("VICTORY_INDIRECT_WINDOW", "1")
+            .env("VICTORY_RELAY_COPY", "1")
+            .env("VICTORY_CARD_STEPS", "2")
+            .env("VICTORY_INDIRECT_BATCH", "2")
+            .env("VICTORY_MAP_THREADS", "1")
+            .env("VICTORY_TITLE_PRIORITIES", "0")
+            .env("VICTORY_CARD_AWAKE", "0")
+            .env("VICTORY_SHOW_AFTER", "1")
+            .env("VICTORY_CARD_BUFFERS_MIN_KB", "64")
+            .env("VICTORY_PORT_CONSTANTS", "0")
+            // Move list translation and submission off the title's recording
+            // threads. The runtime validates relay/cut prerequisites before
+            // it starts these workers and reports a warning if they are absent.
+            .env("VICTORY_THIN", "1")
+            .env("VICTORY_JOIN_PARTS", "8")
+            .env("VICTORY_UPLOAD_AHEAD", "1")
+            .env("VICTORY_ASYNC_SUBMIT", "1")
+            .env("VICTORY_PORT_GUARD", "1")
+            .env("VICTORY_PORT_JOURNAL", "1")
+            .env("VICTORY_CARD_TOUCHED", "1")
+            .env("VICTORY_CARD_COMPARE_EVERY", "30");
         if keep_amd_glass_prepass {
             command.env("VICTORY_AMD_GLASS_PREPASS", "1");
         }
@@ -1179,6 +1208,9 @@ mod app {
                 append_log(state, &format!("Runtime: {} ({build}, {console})", runtime.display()));
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
+                append_log(state, "Профиль производительности: optimized (scripts/play.ps1, не Safe).");
+                append_log(state, "Renderer workers: VICTORY_THIN=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_RELAY=2.");
+                append_log(state, "Optimizations: JOIN_PARTS=8, UPLOAD_AHEAD=1, PORT_GUARD=1, PORT_JOURNAL=1, CARD_TOUCHED=1, CARD_COMPARE_EVERY=30.");
                 if use_fsr {
                     append_log(state, &format!("Апскейлер: AMD FidelityFX FSR через host bridge (VICTORY_FSR_PC=1, VICTORY_UPSCALER=7)."));
                     append_log(state, &format!("FSR SDK: {}", fsr_dir.as_ref().expect("validated FSR directory").display()));
