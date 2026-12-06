@@ -138,6 +138,8 @@ struct Shared {
     options: u32,
     /// Locked by whoever carries out commands alone.
     decoders: Mutex<Vec<Option<OpusDecoder>>>,
+    /// Reused Opus PCM output; PROCESS is serialized with the decoder lock.
+    scratch: Mutex<Vec<f32>>,
     state: Mutex<State>,
 }
 
@@ -232,7 +234,10 @@ fn carry_out(shared: &Shared, work: Work) {
                 }
             }
             PROCESS => match (decoder, &command) {
-                (Some(d), Some(command)) => process(d, shared.options, command, &mut result),
+                (Some(d), Some(command)) => {
+                    let mut scratch = shared.scratch.lock().unwrap_or_else(|e| e.into_inner());
+                    process(d, &mut scratch, shared.options, command, &mut result);
+                }
                 _ => result.error = INVALID_STREAM,
             },
             // Nothing to do but answer; other kinds are refused when queued.
@@ -306,9 +311,10 @@ pub extern "system" fn XApuConnect(
         event,
         options: input.options,
         decoders: Mutex::new((0..streams).map(|_| None).collect()),
+        scratch: Mutex::new(vec![0.0; MAX_FRAMES * 2]),
         state: Mutex::new(State {
             queued: vec![0; streams],
-            results: VecDeque::new(),
+            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
         }),
@@ -419,7 +425,7 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut OpusDecoder, scratch: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -432,8 +438,8 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let pcm = &mut scratch[..MAX_FRAMES * channels];
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
