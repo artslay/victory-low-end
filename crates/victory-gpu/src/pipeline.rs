@@ -845,6 +845,13 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// The exclusive end of a subobject inside a stream, or no end if the size
+/// overflows or extends beyond the description.
+fn subobject_end(at: usize, size: usize, total: usize) -> Option<usize> {
+    let end = at.checked_add(size)?;
+    (end <= total).then_some(end)
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -864,8 +871,12 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
-        // SAFETY: inside the stream the title passes.
+    while desc
+        .size
+        .checked_sub(at)
+        .is_some_and(|remaining| remaining >= 8)
+    {
+        // SAFETY: at least the 8-byte subobject header remains in the stream.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
             tracing::warn!(
@@ -874,6 +885,16 @@ pub(crate) extern "system" fn create_stream(
                 "pipeline subobject of unknown size; the rest is ignored"
             );
             break;
+        };
+        let Some(end) = subobject_end(at, size, desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                total = desc.size,
+                "pipeline subobject: truncated, the description is rejected"
+            );
+            return E_INVALIDARG;
         };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
@@ -885,7 +906,7 @@ pub(crate) extern "system" fn create_stream(
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
-        at += size;
+        at = end;
     }
     hand_out(
         shaders,
@@ -1038,6 +1059,31 @@ mod tests {
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.
+    #[test]
+    fn stream_subobject_bounds_are_checked_without_overflow() {
+        assert_eq!(subobject_end(0, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 16), Some(16));
+        assert_eq!(subobject_end(8, 9, 16), None);
+        assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    }
+
+    #[test]
+    fn truncated_known_stream_subobject_is_rejected() {
+        let mut stream = [0u8; 16];
+        stream[..4].copy_from_slice(&1u32.to_le_bytes()); // vertex shader: 24 bytes
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut pipeline = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut pipeline),
+            crate::object::E_INVALIDARG
+        );
+        assert!(pipeline.is_null());
+    }
+
     #[test]
     fn streams_yield_their_shaders() {
         let (ms, ps) = ([9u8; 7], [4u8; 5]);
