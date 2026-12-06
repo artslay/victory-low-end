@@ -2939,7 +2939,7 @@ static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::p
 
 /// A page's number, spread.
 #[derive(Default)]
-struct PageHash(u64);
+pub(crate) struct PageHash(u64);
 
 impl std::hash::Hasher for PageHash {
     fn finish(&self) -> u64 {
