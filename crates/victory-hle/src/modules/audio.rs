@@ -276,6 +276,18 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
     xma.slot_states = (0..counts[4]).map(|_| AtomicU8::new(SLOT_INACTIVE)).collect();
+    // Allocate every XMA voice's working buffers up front, not while the
+    // time-sensitive title thread is enabling a voice.
+    {
+        let mut spare = lock(&BUFFERS);
+        spare.reserve(counts[4] as usize);
+        while spare.len() < counts[4] as usize {
+            spare.push((
+                VecDeque::with_capacity(2 * VOICE_SAMPLES),
+                Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+            ));
+        }
+    }
     S_OK
 }
 
@@ -283,6 +295,8 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            // Do not keep voice buffers across a context-array lifetime.
+            lock(&BUFFERS).clear();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -376,6 +390,30 @@ const ADVANCE_XMA_READ: u32 = 18;
 
 const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
+/// A buffer pair's PCM capacity, allowing a frame plus the next output block.
+const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK);
+
+/// Buffers of disabled XMA voices, reused by the next voices enabled.
+static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<i16>)>> = Mutex::new(Vec::new());
+
+fn take_buffers() -> (VecDeque<i16>, Vec<i16>) {
+    lock(&BUFFERS).pop().unwrap_or_else(|| {
+        (
+            VecDeque::with_capacity(2 * VOICE_SAMPLES),
+            Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+        )
+    })
+}
+
+fn give_buffers(mut pcm: VecDeque<i16>, mut scratch: Vec<i16>) {
+    pcm.clear();
+    scratch.clear();
+    let mut spare = lock(&BUFFERS);
+    if spare.len() < spare.capacity() {
+        spare.push((pcm, scratch));
+    }
+}
+
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
@@ -488,10 +526,16 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        let (mut pcm, mut scratch) = match slot.take() {
+            Some(old) => (old.pcm, old.scratch),
+            None => take_buffers(),
+        };
+        pcm.clear();
+        scratch.clear();
         *slot = Some(Voice {
             decoder: None,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * context.channels()),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * context.channels()),
+            pcm,
+            scratch,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -537,6 +581,7 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(voice.pcm, voice.scratch);
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -1053,6 +1098,17 @@ mod tests {
         ApuFree(ptr);
         assert_eq!(ApuMapVirtualAddress(ptr), 0);
         assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 6, 1), E_INVALIDARG);
+    }
+
+    #[test]
+    fn disabled_xma_buffers_are_reused_with_capacity() {
+        let (pcm, scratch) = take_buffers();
+        let capacities = (pcm.capacity(), scratch.capacity());
+        give_buffers(pcm, scratch);
+        let (pcm, scratch) = take_buffers();
+        assert!(pcm.capacity() >= capacities.0);
+        assert!(scratch.capacity() >= capacities.1);
+        give_buffers(pcm, scratch);
     }
 
     /// The context arrays and the heap exist once per process: tests that
