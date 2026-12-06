@@ -52,6 +52,7 @@ mod app {
     const WM_TIMER: u32 = 0x0113;
     const WM_NCCREATE: u32 = 0x0081;
     const GWLP_USERDATA: i32 = -21;
+    const GWL_STYLE: i32 = -16;
     const SW_SHOWNORMAL: i32 = 1;
     const CB_ADDSTRING: u32 = 0x0143;
     const CB_GETCURSEL: u32 = 0x0147;
@@ -563,6 +564,8 @@ mod app {
         }
         let position = ((u128::from(made.min(total)) * 1000) / u128::from(total)) as usize;
         unsafe {
+            let style = GetWindowLongPtrW(state.progress, GWL_STYLE) as u32;
+            SetWindowLongPtrW(state.progress, GWL_STYLE, (style & !PBS_MARQUEE) as isize);
             SendMessageW(state.progress, PBM_SETMARQUEE, 0, 0);
             SendMessageW(state.progress, PBM_SETRANGE32, 0, 1000);
             SendMessageW(state.progress, PBM_SETPOS, position, 0);
@@ -632,12 +635,14 @@ mod app {
             return;
         }
         unsafe {
+            let style = GetWindowLongPtrW(state.progress, GWL_STYLE) as u32;
             if active {
-                // A marquee is an indeterminate activity indicator: shader
-                // discovery and de-duplication do not expose a total count.
+                SetWindowLongPtrW(state.progress, GWL_STYLE, (style | PBS_MARQUEE) as isize);
+                // Shader discovery has no reliable total count.
                 SendMessageW(state.progress, PBM_SETMARQUEE, 1, 30);
                 ShowWindow(state.progress, SW_SHOW);
             } else {
+                SetWindowLongPtrW(state.progress, GWL_STYLE, (style & !PBS_MARQUEE) as isize);
                 SendMessageW(state.progress, PBM_SETMARQUEE, 0, 0);
                 ShowWindow(state.progress, SW_HIDE);
             }
