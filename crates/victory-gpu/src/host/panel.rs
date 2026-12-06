@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static PANEL_FORGOTTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(crate) fn forgotten_stats() -> [u64; 2] {
-    let _compile_progress = crate::pipeline::external_compile_job("panel.rs forgotten_stats internal shader/PSO");
     [PANEL_FORGOTTEN[0].load(Ordering::Relaxed), PANEL_FORGOTTEN[1].load(Ordering::Relaxed)]
 }
 use std::time::{Duration, Instant};
