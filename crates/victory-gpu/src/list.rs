@@ -304,7 +304,7 @@ fn give_states(states: Vec<crate::draw::State>) {
         if spare.0.len() >= STATE_POOL_MAX.0
             || spare.1.saturating_add(bytes) > STATE_POOL_MAX.1
         {
-            break;
+            continue;
         }
         spare.1 += bytes;
         spare.0.push(state);
