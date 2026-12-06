@@ -958,6 +958,13 @@ impl Decoder {
         self.reset();
     }
 
+/// What one decoder carries into the next one of an XMA stream.
+#[derive(Clone, Debug)]
+pub struct Carry {
+    block_len: [u16; 2],
+    samples: Vec<i16>,
+}
+
 /// What this decoder carries into its next frame, for a stream that
     /// goes on in another decoder (the console's XMA contexts of one voice
     /// chain through an overlap buffer): each channel's last block length
