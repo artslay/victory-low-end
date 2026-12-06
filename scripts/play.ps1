@@ -18,7 +18,7 @@ param(
 )
 $settings = @{
     # The base: the title's own upscaler, 1080p, and the pipelines a run draws with written down
-    # (`victory warm --used` makes them ahead of the next run).
+    # (`victory warm --jobs 2` compiles the saved title pipeline descriptions before the next run).
     VICTORY_UPSCALER = '6'; VICTORY_MEMORY_CARD_MB = '1024'; VICTORY_DISPLAY_MODE = '1920x1080'
     VICTORY_PIPELINE_BOOK = '1'; VICTORY_NO_WATCHDOG = '1'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -58,4 +58,12 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-O
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --console $Console --execute } finally { Pop-Location }
+try {
+    # Warm every previously recorded title PSO before the title starts loading
+    # its world. On the first run the pipeline book is empty and this is a no-op.
+    & $victory warm --jobs 2
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Pipeline warmup failed with exit code $LASTEXITCODE; continuing with runtime PSO compilation."
+    }
+    & $victory run $Exe --console $Console --execute
+} finally { Pop-Location }
