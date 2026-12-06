@@ -1109,6 +1109,7 @@ mod tests {
 
     #[test]
     fn disabled_xma_buffers_are_reused_with_capacity() {
+        let _serial = lock(&CONTEXT_TESTS);
         let (pcm, scratch, frame) = take_buffers();
         let capacities = (pcm.capacity(), scratch.capacity(), frame.capacity());
         give_buffers(pcm, scratch, frame);
