@@ -32,6 +32,9 @@ screen), but the controls still answer at the rendered rate. **It is playable-is
 ## What it changes
 
 - Less waiting and lock traffic on the threads that translate the title's lists, and buffers that are reused instead of made every frame.
+- Queue/helper threads do not block behind an active held-queue drain; fence and Present releases remain synchronous. Set `VICTORY_OPT_RELEASE_HELD=0` to restore synchronous speculative releases.
+- Completed draw-state and host-list recycling is batched; already parked command lists skip a second cleanup pass. Set `VICTORY_OPT_LIST_REUSE=0` to restore cleanup on every reset/park.
+- View-heap stride words are mirrored in normal RAM so unchanged values skip redundant stores to the write-combined mapping.
 - The upscaler's work written into the list's own stream, so the title does not wait for it.
 - PC FidelityFX upscaling and frame generation (you supply AMD's DLLs).
 - AMD breakable-glass alpha-prepass workaround: skips only shader `cad3ecfdcdcf2a7d` on AMD GPUs, following LARP's fix for the affected glass pass. Set `VICTORY_AMD_GLASS_PREPASS=1` before starting the launcher to force the original pass back on.
