@@ -602,6 +602,19 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        // AMD's D3D12 drivers may diverge on a descriptor-heap index that is
+        // uniform by contract. Read lane zero once for uniform, non-constant
+        // indices; preserve NonUniformResourceIndex exactly as supplied.
+        let index = if super::lower::heap_first_lane()
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
