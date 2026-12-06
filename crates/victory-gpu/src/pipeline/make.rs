@@ -759,6 +759,98 @@ pub(crate) fn progress() -> (u64, u64, u64) {
     (progress.made, progress.total, progress.pending)
 }
 
+/// The title's menu is kept input-neutral while the initial PSO batch is made.
+static HOLD_INPUT: AtomicBool = AtomicBool::new(false);
+static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+pub(crate) fn holding_input() -> bool {
+    HOLD_INPUT.load(Ordering::Relaxed)
+}
+
+/// The saved pipeline catalogue has been read and every usable entry queued.
+pub(crate) fn listed_queue_finished() {
+    LISTED_QUEUED.store(true, Ordering::Release);
+}
+
+/// Starts catalogue warming on the first title pipeline creation, then queues
+/// every pipeline the title creates. This is the in-process equivalent of
+/// LARP's make::created/listed path; no separate victory warm process is used.
+pub(crate) fn created(p: &Arc<Pending>) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        HOLD_INPUT.store(true, Ordering::Release);
+        LISTED_QUEUED.store(false, Ordering::Release);
+        start_progress_reporting();
+        super::known::queue_known();
+    });
+    queue_listed(p);
+}
+
+/// Queue a pipeline restored from the previous run's catalogue.
+pub(crate) fn queue_listed(p: &Arc<Pending>) {
+    if !p.shaders.is_empty() {
+        start(p, EARLY);
+    }
+}
+
+/// Emits the real queue counts for the launcher and releases the menu hold
+/// after the catalogue is queued and the queue has remained empty for 3 s.
+fn start_progress_reporting() {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new()
+            .name("victory-pipeline-progress".into())
+            .spawn(|| {
+                let mut last = None;
+                let mut empty_since: Option<Instant> = None;
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let state = progress_state();
+                    if state.pending == 0 {
+                        if HOLD_INPUT.load(Ordering::Relaxed)
+                            && LISTED_QUEUED.load(Ordering::Acquire)
+                        {
+                            let since = *empty_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= HOLD_EMPTY {
+                                HOLD_INPUT.store(false, Ordering::Release);
+                                tracing::info!(
+                                    made = state.made,
+                                    total = state.total,
+                                    "pipeline menu hold released: the initial PSO queue is empty"
+                                );
+                            }
+                        }
+                    } else {
+                        empty_since = None;
+                    }
+
+                    let holding = HOLD_INPUT.load(Ordering::Acquire);
+                    let current = (state.batch_id, state.made, state.total, state.pending, holding);
+                    if state.total > 0 && last != Some(current) {
+                        println!(
+                            "VICTORY_PIPELINE_PROGRESS {} {} {} {} {}",
+                            state.batch_id,
+                            state.made,
+                            state.total,
+                            state.pending,
+                            u8::from(holding)
+                        );
+                        let _ = std::io::stdout().flush();
+                        last = Some(current);
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            HOLD_INPUT.store(false, Ordering::Release);
+            tracing::warn!(error = %error, "pipeline progress thread could not start; menu input is not held");
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// An RAII marker for internal shaders/PSOs made outside the title-pipeline queue.
 pub(crate) struct ExternalCompileGuard {
     name: &'static str,
