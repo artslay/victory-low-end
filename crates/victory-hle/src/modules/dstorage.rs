@@ -1662,14 +1662,22 @@ fn scratch<R>(
     f: impl FnOnce(&mut [u8]) -> R,
 ) -> R {
     const SCRATCH_KEPT: usize = 16 << 20;
+    // Keep reusable scratch bounded per worker. Oversized or nested borrows
+    // use a temporary allocation instead of pinning large staging buffers to
+    // every long-lived worker thread.
     buffer.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut kept) if len <= SCRATCH_KEPT => {
+        Ok(mut kept) if len <= SCRATCH_KEPT && kept.capacity() <= SCRATCH_KEPT => {
             if kept.len() < len {
                 kept.resize(len, 0);
             }
             f(&mut kept[..len])
         }
-        _ => f(&mut vec![0; len]),
+        Ok(mut kept) => {
+            kept.clear();
+            drop(kept);
+            f(&mut vec![0; len])
+        }
+        Err(_) => f(&mut vec![0; len]),
     })
 }
 
