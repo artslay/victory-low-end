@@ -957,6 +957,7 @@ impl Decoder {
         }
         self.reset();
     }
+}
 
 /// What the decoder carries into the next one of an XMA stream.
 #[derive(Clone, Debug)]
