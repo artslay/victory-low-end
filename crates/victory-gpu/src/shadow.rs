@@ -1132,7 +1132,13 @@ pub(crate) fn relay_fetched(number: u64) {
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+/// In-flight range keys are layer-owned addresses and lengths; use the same
+/// inexpensive numeric-key hasher as the write-watch journal instead of SipHash.
+struct Flights(std::collections::HashMap<
+    (usize, usize),
+    (u32, u64),
+    std::hash::BuildHasherDefault<crate::watch::PageHash>,
+>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
