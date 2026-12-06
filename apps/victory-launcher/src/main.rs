@@ -288,6 +288,11 @@ mod app {
         settings_ready: bool,
         settings_dirty: bool,
         child: Option<Child>,
+        warm_child: Option<Child>,
+        warm_log_reader: Option<File>,
+        warm_log_pending: Vec<u8>,
+        warm_log_path: Option<PathBuf>,
+        warm_resume: bool,
         shader_child: Option<Child>,
         shader_log_reader: Option<File>,
         shader_log_pending: Vec<u8>,
@@ -1535,8 +1540,9 @@ mod app {
             precompile_button: std::ptr::null_mut(), status: std::ptr::null_mut(),
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
             root, settings_path, settings_ready: false, settings_dirty: false,
-            child: None, shader_child: None,
-            shader_log_reader: None, shader_log_pending: Vec::new(),
+            child: None, warm_child: None, warm_log_reader: None,
+            warm_log_pending: Vec::new(), warm_log_path: None, warm_resume: false,
+            shader_child: None, shader_log_reader: None, shader_log_pending: Vec::new(),
             watchdog_pressure_samples: 0, watchdog_triggered: false,
         };
         let raw = Box::into_raw(Box::new(state));
