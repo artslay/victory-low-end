@@ -401,7 +401,7 @@ mod app {
         let parent = path.parent().ok_or_else(|| "Некорректный путь настроек лаунчера.".to_owned())?;
         fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
         let contents = format!(
-            "version=1\\ngame_exe={}\\nprofile={}\\noutput_mode={}\\nrender_scale={}\\nwatchdog={}\\nframe_generation={}\\nskip_movies={}\\nambient={}\\nfsr={}\\nfsr_directory={}\\n",
+            "version=1\ngame_exe={}\nprofile={}\noutput_mode={}\nrender_scale={}\nwatchdog={}\nframe_generation={}\nskip_movies={}\nambient={}\nfsr={}\nfsr_directory={}\n",
             encode_setting(&settings.game_exe),
             settings.profile,
             settings.output_mode,
@@ -427,6 +427,23 @@ mod app {
             return Err(format!("Не удалось обновить настройки {}: {error}", path.display()));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod launcher_settings_tests {
+        use super::{decode_setting, encode_setting};
+
+        #[test]
+        fn setting_values_round_trip_paths_and_special_characters() {
+            let value = "F:\\Games\\VIctory = test%\\моя игра\\game.exe";
+            assert_eq!(decode_setting(&encode_setting(value)), value);
+        }
+
+        #[test]
+        fn setting_values_round_trip_line_breaks() {
+            let value = "first line\\nsecond line\\rthird line";
+            assert_eq!(decode_setting(&encode_setting(value)), value);
+        }
     }
 
     fn append_log(state: &AppState, line: &str) {
