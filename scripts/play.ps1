@@ -17,8 +17,7 @@ param(
     [hashtable]$More = @{}
 )
 $settings = @{
-    # The base: the title's own upscaler, 1080p, and the pipelines a run draws with written down
-    # (`victory warm --jobs 2` compiles the saved title pipeline descriptions before the next run).
+    # The base: the title's own upscaler, 1080p, and the pipeline descriptions saved for in-game warming.
     VICTORY_UPSCALER = '6'; VICTORY_MEMORY_CARD_MB = '1024'; VICTORY_DISPLAY_MODE = '1920x1080'
     VICTORY_PIPELINE_BOOK = '1'; VICTORY_NO_WATCHDOG = '1'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
