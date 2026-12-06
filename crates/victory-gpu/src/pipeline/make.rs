@@ -671,7 +671,9 @@ fn begin_progress_item() -> u64 {
             if WAITING.load(Ordering::Relaxed) != 0 {
                 continue;
             }
-            if EXTERNAL_WAITING.load(Ordering::Relaxed) == 0 {
+            if EXTERNAL_WAITING.load(Ordering::Relaxed) == 0
+                && !HOLD_INPUT.load(Ordering::Relaxed)
+            {
                 begin_progress_batch();
             }
             return WAITING.fetch_add(1, Ordering::Relaxed) + 1;
@@ -694,6 +696,7 @@ fn begin_external_progress_item() -> u64 {
     let _progress = PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if WAITING.load(Ordering::Relaxed) == 0
         && EXTERNAL_WAITING.load(Ordering::Relaxed) == 0
+        && !HOLD_INPUT.load(Ordering::Relaxed)
     {
         begin_progress_batch();
     }
@@ -780,8 +783,16 @@ pub(crate) fn listed_queue_finished() {
 pub(crate) fn created(p: &Arc<Pending>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        HOLD_INPUT.store(true, Ordering::Release);
-        LISTED_QUEUED.store(false, Ordering::Release);
+        {
+            let _progress = PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if WAITING.load(Ordering::Relaxed) == 0
+                && EXTERNAL_WAITING.load(Ordering::Relaxed) == 0
+            {
+                begin_progress_batch();
+            }
+            HOLD_INPUT.store(true, Ordering::Release);
+            LISTED_QUEUED.store(false, Ordering::Release);
+        }
         start_progress_reporting();
         super::known::queue_known();
     });
