@@ -269,6 +269,9 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Normal-RAM mirror of stride words: avoid repeated stores into the
+    /// write-combined upload mapping when a descriptor's stride is unchanged.
+    stride_mirror: Box<[std::sync::atomic::AtomicU32]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2184,6 +2187,14 @@ impl HostHeap {
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            stride_mirror: if strides.is_some() {
+                let slots = (count as usize)
+                    .saturating_add(extra as usize)
+                    .min(victory_shader::emit::SLOT_STRIDES_COUNT as usize);
+                (0..slots).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
+            } else {
+                Box::new([])
+            },
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -2397,18 +2408,28 @@ impl HostHeap {
     /// before. The title's slots have theirs from `note_buffer` whatever the
     /// switch, and are left alone here.
     #[inline]
+    /// Writes a stride-table word only when its value changed. The mapping
+    /// is write-combined; avoiding redundant stores also avoids their WC flush.
+    #[inline]
+    fn set_stride_word(&self, index: u32, word: u32) {
+        let Some((_, _, data)) = &self.strides else {
+            return;
+        };
+        let write = self
+            .stride_mirror
+            .get(index as usize)
+            .is_none_or(|held| held.swap(word, std::sync::atomic::Ordering::Relaxed) != word);
+        if write && index < victory_shader::emit::SLOT_STRIDES_COUNT {
+            // SAFETY: index is within the mapped stride table.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+    }
+
     fn table_word(&self, index: u32, word: u32) {
         if index < self.count || !victory_shader::emit::table_slot_words() {
             return;
         }
-        if let Some((_, _, data)) = &self.strides
-            && index < victory_shader::emit::SLOT_STRIDES_COUNT
-        {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had), and the slot is this
-            // caller's until its flight has landed.
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
-        }
+        self.set_stride_word(index, word);
     }
 
     /// The table's buffer, for a list to hold.
@@ -3383,9 +3404,7 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
+            self.set_stride_word(index, stride.unwrap_or(0) | kind);
             write_view_address(*data, index, view);
         }
         let was = if stride.is_some() {
