@@ -1285,9 +1285,15 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: 
             }
         }
     }
-    // per region: LDS reads, LDS writes
+    // Per region: LDS reads, plain writes (ds_write*) and atomic writes.
+    // Mixing a non-atomic write with an atomic write in one divergent region
+    // is unsafe even when that region has no LDS reads: wave halves can race
+    // on the same dword. Keep this distinction separate from the broader
+    // read/write checks below.
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    let mut plain_writes = vec![false; n];
+    let mut atomic_writes = vec![false; n];
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
@@ -1302,6 +1308,11 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: 
                 reads[r] = true;
             } else {
                 writes[r] = true;
+                if name.starts_with("ds_write") {
+                    plain_writes[r] = true;
+                } else {
+                    atomic_writes[r] = true;
+                }
             }
         }
     }
@@ -1318,7 +1329,10 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: 
     let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
     let regions_on = lds_regions_enabled();
     let mut bad_blocks = Vec::new();
-    for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
+    for r in (0..n)
+        .filter(|&r| (reads[r] && writes[r]) || (plain_writes[r] && atomic_writes[r]))
+        .collect::<Vec<_>>()
+    {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
         let safe = (flags_on && lds_flag_region(p, st, &blocks))
             || (regions_on
