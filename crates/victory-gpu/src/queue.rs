@@ -368,7 +368,40 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         // Every holder checks this after its pass. A helper that could not
         // acquire RELEASING sets it before returning.
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(all, None);
+        drop(one);
+        if !opt || !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        one = match RELEASING.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
+    }
+}
+
+
+/// Runs ready work on all queues, but lets only the queue passed to
+/// PresentX pass an unmet fence or memory-value wait. This is separate from
+/// the ordinary release pass so unrelated queues retain their dependencies.
+#[cfg(windows)]
+fn release_held_for_present(presenting: This, force_present: bool) {
+    if behind::on() {
+        behind::wake();
+        return;
+    }
+    if lock(&WAITING).is_empty() {
+        return;
+    }
+    let _looking = crate::timeline::span("looking at what queues hold for present");
+    let opt = opt_release_held();
+    // Present is synchronous: do not show the frame while another release
+    // pass still owns the queue state.
+    let mut one = lock(&RELEASING);
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        drain_held(false, force_present.then_some(presenting as usize));
         drop(one);
         if !opt || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -382,11 +415,12 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 }
 
 #[cfg(windows)]
-fn drain_held(all: bool) {
+fn drain_held(all: bool, presenting: Option<usize>) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
+            let force = all || presenting == Some(q);
             // SAFETY: a live queue: one released is taken off the list.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
@@ -394,11 +428,11 @@ fn drain_held(all: bool) {
                 match held.first() {
                     None => break,
                     Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                        if !force && crate::fence::completed(fence as This) < value =>
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                    Some(Held::Value(wait)) if !force && !value_met(wait) => break,
                     Some(_) => {}
                 }
                 match held.remove(0) {
@@ -406,7 +440,7 @@ fn drain_held(all: bool) {
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
-                        if all && !value_met(&wait) {
+                        if force && !value_met(&wait) {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -421,7 +455,7 @@ fn drain_held(all: bool) {
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
-                                "RUN held submission of {} lists (forced {all})",
+                                "RUN held submission of {} lists (forced {force})",
                                 order.len()
                             )
                         });
@@ -445,13 +479,13 @@ fn drain_held(all: bool) {
                                 crate::list::recycle(lists, &order);
                             }
                         }
-                        if all {
+                        if force {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
-                                    "a queue still held a submission at a present: its fence was not reached"
+                                    "the presenting queue still held a submission past an unmet wait"
                                 );
                             }
                         }
@@ -985,25 +1019,23 @@ extern "system" fn present(
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
-    // Submissions sent to the card and not waited for are settled first,
-    // and what that frees runs in its own order, before anything is forced.
-    #[cfg(windows)]
-    if behind::on() {
-        // The present goes into the line of what the queues were given.
-    } else if crate::host::late() && !crate::host::late_free_present() {
-        crate::host::settle_for_present();
-        release_held(false, Releaser::Present);
-        crate::host::settle_for_present();
-    } else if crate::host::late() {
-        // The present is sent ahead too: what waits for a value a flight
-        // will write runs behind that flight, and nothing is settled here.
-        release_held(false, Releaser::Present);
-    }
-    // shortcut: what a queue still holds at a present runs now, whatever
-    // its fence: a wait is not kept across frames.
+    // Make ready work from every queue visible first, but only allow this
+    // presenting queue to pass an unmet wait. Other queues retain their
+    // fence and memory-value dependencies across this PresentX.
     #[cfg(windows)]
     if !behind::on() {
-        release_held(forces(), Releaser::Present);
+        let late = crate::host::late();
+        let settle = late && !crate::host::late_free_present();
+        if settle {
+            crate::host::settle_for_present();
+        }
+        if late {
+            release_held(false, Releaser::Present);
+        }
+        if settle {
+            crate::host::settle_for_present();
+        }
+        release_held_for_present(this, forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
