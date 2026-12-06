@@ -173,6 +173,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Select the matching D3D12 runtime before delay-loaded d3d12.dll is first used.
+    agility::choose();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
