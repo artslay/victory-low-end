@@ -520,6 +520,18 @@ pub(crate) fn progress() -> (u64, u64, u64) {
     make::progress()
 }
 
+/// Detailed batch identity and source information for the in-game progress UI.
+#[cfg(windows)]
+pub(crate) fn progress_state() -> make::ProgressState {
+    make::progress_state()
+}
+
+/// Tracks a one-off D3D12 helper shader/PSO created outside the title pipeline queue.
+#[cfg(windows)]
+pub(crate) fn external_compile_job(name: &'static str) -> make::ExternalCompileGuard {
+    make::external_compile_job(name)
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
