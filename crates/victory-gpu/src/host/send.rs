@@ -117,6 +117,7 @@ fn masked_pass(host: &Host) -> Option<&'static Pass> {
 }
 
 fn made(host: &Host, source: &str, called: &'static str) -> Option<Pass> {
+    let _compile_progress = crate::pipeline::external_compile_job("send.rs made internal shader/PSO");
     let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
     // SAFETY: the code lives through the calls; the root signature is
     // inside it.
