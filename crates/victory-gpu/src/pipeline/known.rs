@@ -216,6 +216,60 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+/// Restores the title's saved PSO descriptions into the running process's
+/// normal worker queue. The title still creates its own menu and world
+/// pipelines; those are queued by `make::created` as they are described.
+pub(crate) fn queue_known() {
+    let Some(dir) = super::library::folder() else {
+        super::make::listed_queue_finished();
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("victory-pipelines-listed".into())
+        .spawn(move || {
+            let mut places = HashMap::new();
+            walk_shaders(&dir, |stage, hash, at, len| {
+                places.insert(hash, (stage, at, len));
+            });
+            let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+                super::make::listed_queue_finished();
+                tracing::info!("no saved pipeline shader catalogue; compiling pipelines as the title creates them");
+                return;
+            };
+            let mut entries = Vec::new();
+            walk_pipelines(&dir, |_, entry| entries.push(entry.to_vec()));
+            let mut read = |hash: &[u8; 32]| {
+                let &(_, at, len) = places.get(hash)?;
+                let mut bytes = vec![0; len as usize];
+                file.seek(SeekFrom::Start(at)).ok()?;
+                file.read_exact(&mut bytes).ok()?;
+                Some(bytes)
+            };
+            let mut queued = 0usize;
+            let mut unavailable = 0usize;
+            for entry in &entries {
+                let Some((shaders, graphics)) = parse(entry, &mut read) else {
+                    unavailable += 1;
+                    continue;
+                };
+                let pipeline = super::make::shared(super::make::Pending::new(shaders, graphics));
+                super::make::queue_listed(&pipeline);
+                queued += 1;
+            }
+            super::make::listed_queue_finished();
+            tracing::info!(
+                known = entries.len(),
+                queued,
+                unavailable,
+                "saved title pipelines queued in the live worker pool"
+            );
+        });
+    if let Err(error) = spawned {
+        super::make::listed_queue_finished();
+        tracing::warn!(error = %error, "could not queue saved title pipelines");
+    }
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
