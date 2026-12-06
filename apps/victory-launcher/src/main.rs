@@ -1055,40 +1055,41 @@ mod app {
         config: &Path,
         root: &Path,
     ) -> Result<String, String> {
-        let early = cache.join("pipelines").join("early-pipelines.txt");
-        let listed = match fs::read_to_string(&early) {
-            Ok(text) => text,
+        let known = cache.join("pipelines").join("known-pipelines.bin");
+        let known_bytes = match fs::metadata(&known) {
+            Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok("Prewarm: ранний список ещё не создан; первый запуск соберёт его автоматически.".to_owned());
+                return Ok("Prewarm: база pipeline ещё не создана; первый запуск запишет её.".to_owned());
             }
-            Err(error) => return Err(format!("Не удалось прочитать {}: {error}", early.display())),
+            Err(error) => return Err(format!("Не удалось проверить {}: {error}", known.display())),
         };
-        if !listed.lines().any(|line| !line.trim().is_empty()) {
-            return Ok("Prewarm: нет ранее использованных pipeline; первый запуск соберёт список.".to_owned());
+        if known_bytes < 4 {
+            return Ok("Prewarm: база pipeline пока пуста; первый запуск запишет её.".to_owned());
         }
 
         let mut command = Command::new(runtime);
-        command.arg("warm").arg("--used").arg("--jobs").arg("2")
+        command.arg("warm").arg("--jobs").arg("2")
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .env("VICTORY_CONFIG", config)
+            .creation_flags(CREATE_NO_WINDOW);
+        // The game child clears inherited VICTORY_* and MIMALLOC_* variables
+        // before installing its explicit profile. Do the same here so the
+        // prewarmed DXIL/PSO fingerprint cannot diverge from the game run.
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if name.starts_with("VICTORY_") || name.starts_with("MIMALLOC_") {
+                command.env_remove(key);
+            }
+        }
+        command.env("VICTORY_CONFIG", config)
             .env("VICTORY_GAME_DIR", game_dir)
             .env("VICTORY_CACHE_DIR", cache)
             .env("VICTORY_DATA_DIR", data)
             .env("VICTORY_LOG", "info")
-            // Match the exact shader-translation capabilities of the runtime.
-            .env("VICTORY_HOST_MAX_WAVE", "64")
-            .env("VICTORY_HOST_MIN_WAVE", "32")
-            .env("VICTORY_HOST_RDNA", "1")
-            .env("VICTORY_EMULATE_MESH", "1")
-            .env("VICTORY_HEAP_FIRST_LANE", "0")
+            .env("VICTORY_RT_MISS", "1")
             .env("VICTORY_D3D12_BACKGROUND", "0");
-        if let Some(agility) = std::env::var_os("VICTORY_AGILITY") {
-            command.env("VICTORY_AGILITY", agility);
-        }
         let mut child = command.spawn().map_err(|error| {
             format!("Не удалось запустить offline pipeline warmup: {error}")
         })?;
@@ -1321,7 +1322,7 @@ mod app {
                 append_log(state, &format!("Профиль: {console_label}"));
                 append_log(state, &format!("Разрешение вывода игры: {display_mode}"));
                 append_log(state, "Профиль производительности: optimized (scripts/play.ps1, не Safe).");
-                append_log(state, "Pipeline book: VICTORY_PIPELINE_BOOK=1 — сохраняю описания PSO для prewarm перед следующим запуском.");
+                append_log(state, "Pipeline book: VICTORY_PIPELINE_BOOK=1 — сохраняю все известные описания PSO для prewarm перед следующим запуском.");
                 append_log(state, &prewarm_note);
                 append_log(state, "Renderer workers: VICTORY_THIN=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_RELAY=2.");
                 append_log(state, "Optimizations: JOIN_PARTS=8, UPLOAD_AHEAD=1, PORT_GUARD=1, PORT_JOURNAL=1, CARD_TOUCHED=1, CARD_COMPARE_EVERY=30.");
