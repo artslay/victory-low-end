@@ -62,8 +62,8 @@ enum Held {
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// Only a speculative pass after a landing may return rather than wait for
-/// another release pass. Queue, fence, and present callers stay synchronous.
+/// Speculative queue/helper passes may return rather than wait for another
+/// release pass. Fence and present callers stay synchronous.
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Releaser {
@@ -351,7 +351,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
     let _looking = crate::timeline::span("looking at what queues hold");
     let opt = opt_release_held();
-    let speculative = opt && !all && by == Releaser::Helper;
+    let speculative = opt && !all && !matches!(by, Releaser::Fence | Releaser::Present);
     let mut one = if speculative {
         // If another caller is already draining, let it do another pass
         // after this speculative request instead of blocking the frame helper.
