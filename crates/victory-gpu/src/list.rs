@@ -413,9 +413,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let mut states = Vec::with_capacity(lists.len());
     if !pools() {
         for Detached { _uploads, _state, .. } in lists {
-            if let Some(state) = _state
-                && let Some(state) = prepare_state(state, state_pool)
-            {
+            if let Some(state) = prepare_state(_state, state_pool) {
                 states.push(state);
             }
             drop(_uploads);
@@ -432,9 +430,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     };
     let mut to_idle = Vec::with_capacity(lists.len());
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        if let Some(state) = _state
-            && let Some(state) = prepare_state(state, state_pool)
-        {
+        if let Some(state) = prepare_state(_state, state_pool) {
             // Clear draw-state resource references before parking the host list,
             // matching the original release order.
             states.push(state);
