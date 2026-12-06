@@ -77,6 +77,7 @@ fn carries_root_signature(bytes: &[u8]) -> bool {
 /// as the entry's: the answer only decides whether a second compile is
 /// attempted, so it errs towards compiling again.
 fn asks_for_root_signature(source: &str, entry: &str) -> bool {
+    let _compile_progress = crate::pipeline::external_compile_job("dxc.rs asks_for_root_signature internal shader/PSO");
     if !source.contains("RootSignature") {
         return false;
     }
@@ -113,6 +114,7 @@ fn asks_for_root_signature(source: &str, entry: &str) -> bool {
 /// `D3DCompile`: the system's compiler, which on Windows compiles all of
 /// this source.
 fn system(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    let _compile_progress = crate::pipeline::external_compile_job("dxc.rs system internal shader/PSO");
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::core::PCSTR;
@@ -166,6 +168,7 @@ fn system(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<
 /// oldest profile DXC knows, and 6.0 takes everything 5.1 does), root
 /// signature inside.
 fn dxc(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    let _compile_progress = crate::pipeline::external_compile_job("dxc.rs dxc internal shader/PSO");
     type Create = unsafe extern "system" fn(
         *const GUID,
         *const GUID,
@@ -306,6 +309,7 @@ fn sign(compiler: HMODULE, bytes: &mut [u8]) -> windows::core::Result<()> {
 
 /// A NUL-terminated UTF-16 copy of `text`, for DXC's arguments.
 fn wide(text: &str) -> Vec<u16> {
+    let _compile_progress = crate::pipeline::external_compile_job("dxc.rs wide internal shader/PSO");
     text.encode_utf16().chain([0]).collect()
 }
 
@@ -336,6 +340,7 @@ void main() { b.Store(8, b.Load(0) + b.Load(4)); }
 
     #[test]
     fn a_shader_the_system_compiler_refuses_is_compiled_by_dxc() {
+        let _compile_progress = crate::pipeline::external_compile_job("dxc.rs a_shader_the_system_compiler_refuses_is_compiled_by_dxc internal shader/PSO");
         let refused = match system(SOURCE, "main", "cs_5_1") {
             Ok(_) => {
                 println!("the system compiler compiled it: DXC is not exercised here");
