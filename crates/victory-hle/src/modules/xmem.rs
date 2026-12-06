@@ -68,6 +68,78 @@ const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+/// Virtual address space reserved below 4 GiB before D3D12 driver startup,
+/// leaving room for the title's 32-bit XMem heap.
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Reserves virtual-only address space below 4 GiB before the D3D12 device
+/// is created. It is released and the allocation retried if the title later
+/// needs a 32-bit range that cannot fit around the reservation.
+pub fn reserve_low4g_cushion() {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    for mb in [512usize, 384, 256] {
+        // SAFETY: this reserves virtual address space only; no pages are committed.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                mb * MIB,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *slot = Some(at as usize);
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                size_mb = mb,
+                "xmem: reserved low-4GiB virtual-address cushion before D3D12 startup"
+            );
+            return;
+        }
+    }
+    tracing::warn!(
+        error = %std::io::Error::last_os_error(),
+        "xmem: could not reserve low-4GiB address cushion; 32-bit XMem allocations will use available space"
+    );
+}
+
+/// Releases the optional low-4GiB cushion once, for a 32-bit allocation retry.
+fn release_low4g_cushion() -> bool {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = slot.take() else {
+        return false;
+    };
+    // SAFETY: the stored address is our own whole-region reservation.
+    let released = unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } != 0;
+    if released {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            "xmem: released low-4GiB address cushion for a title allocation"
+        );
+    } else {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            error = %std::io::Error::last_os_error(),
+            "xmem: failed to release low-4GiB address cushion"
+        );
+    }
+    released
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -138,8 +210,8 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    // parameter points at `requirements`, which outlives both calls.
+    let mut at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -154,6 +226,21 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+        // SAFETY: same reservation arguments, retried after freeing our own
+        // low-address cushion to make a contiguous 32-bit range available.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
