@@ -893,6 +893,27 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// Moves a requested PSO to the front of the request queue without
+    /// adding a duplicate. Screen/early/slow queues retain their own order.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED
+            || (p.screen && screens_first())
+        {
+            return;
+        }
+        if self.requested.front().is_some_and(|front| Arc::ptr_eq(front, p)) {
+            return;
+        }
+        let entry = if self.requested.back().is_some_and(|back| Arc::ptr_eq(back, p)) {
+            self.requested.pop_back()
+        } else if let Some(pos) = self.requested.iter().position(|q| Arc::ptr_eq(q, p)) {
+            self.requested.remove(pos)
+        } else {
+            None
+        };
+        self.requested.push_front(entry.unwrap_or_else(|| p.clone()));
+    }
+
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
@@ -913,6 +934,13 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
+}
+
+/// Promotes a PSO that an active draw is waiting for, if a worker has not
+/// claimed it. Screen work remains under its dedicated priority queue.
+fn bump(p: &Arc<Pending>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.bump(p);
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
