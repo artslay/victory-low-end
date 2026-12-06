@@ -1308,7 +1308,10 @@ mod app {
                 state.pipeline_progress_batch = 0;
                 state.pipeline_progress_made = 0;
                 state.pipeline_progress_total = 0;
-                unsafe { EnableWindow(state.launch_button, 0); }
+                unsafe {
+                    ShowWindow(state.progress, SW_HIDE);
+                    EnableWindow(state.launch_button, 0);
+                }
                 set_text(state.status, &format!("Runtime запущен (PID {pid})"));
                 append_log(state, &format!("Игра: {}", game.display()));
                 state.watchdog_pressure_samples = 0;
