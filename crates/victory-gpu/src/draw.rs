@@ -2899,18 +2899,24 @@ impl State {
             if fallback && sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            // D3D12 accepts at most the view and sampler heaps here.
+            // Keep the COM objects on the list, but avoid allocating a Vec
+            // every time the descriptor heaps change.
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut heap_count = 0usize;
             if let Some(h) = view_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heap_count] = Some(h);
+                heap_count += 1;
             }
             if let Some(h) = sampler_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heap_count] = Some(h);
+                heap_count += 1;
             }
-            if !heaps.is_empty() {
+            if heap_count != 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { list.list.SetDescriptorHeaps(&heaps) };
+                unsafe { list.list.SetDescriptorHeaps(&heaps[..heap_count]) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
