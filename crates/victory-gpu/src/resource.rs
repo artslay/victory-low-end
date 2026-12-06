@@ -321,10 +321,8 @@ pub(crate) fn stands_in(this: This) -> bool {
         return false;
     }
     let own = pc_format(resource(this).desc.format);
-    target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+    let stand_in = target_format(own);
+    stand_in != own && host_copy(this).is_some_and(|host| host.format == stand_in)
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -660,12 +658,10 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// the host copy is typed.
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
-    let host = host_resource(this)?;
+    let host = host_copy(this)?;
     let own = pc_format(resource(this).desc.format);
-    // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
-    // A stand-in target is typed.
-    (format != own && format != target_format(own)).then_some(own)
+    // The host format is immutable and cached when its resource is made.
+    (host.format != own && host.format != target_format(own)).then_some(own)
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -1227,9 +1223,10 @@ pub(crate) struct HostTexture {
     /// many levels the copy put in (its views show them).
     pub(crate) prefill: std::sync::Mutex<Option<(u32, std::sync::Arc<Vec<u8>>)>>,
     pub(crate) prefilled: std::sync::atomic::AtomicU32,
-    /// The texture's flags (asked once: the runtime takes 100 ns to say, and
-    /// every texture of every draw is asked about).
+    /// The texture's flags and DXGI format (immutable after creation).
+    /// Cache both: repeated GetDesc calls are on the per-draw view path.
     flags: u32,
+    format: u32,
     /// VRAM bytes saved on this host copy by `VICTORY_TEXTURE_DROP_MIPS`
     /// (counted in [`DROPPED_MIP_SAVED`] while this copy lives).
     drop_saved: u64,
@@ -3063,8 +3060,10 @@ impl HostTexture {
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
-        // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        // SAFETY: a live texture; description fields are immutable.
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let format = desc.Format.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -3083,6 +3082,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            format,
             drop_saved: 0,
         }
     }
@@ -3095,8 +3095,10 @@ impl HostTexture {
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        // SAFETY: a live texture; description fields are immutable.
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let format = desc.Format.0 as u32;
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -3113,6 +3115,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            format,
             drop_saved: 0,
         }
     }
