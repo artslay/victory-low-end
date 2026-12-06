@@ -1043,6 +1043,10 @@ mod app {
     fn precompile_shaders(state: &mut AppState) {
         flush_launcher_settings(state, true);
         if state.shader_child.is_some() { return; }
+        if state.warm_child.is_some() {
+            error_box(state.hwnd, "Дождитесь завершения предварительной компиляции pipeline перед shader precompile.");
+            return;
+        }
         if state.child.is_some() {
             error_box(state.hwnd, "Сначала завершите игру: precompile использует тот же shader cache.");
             return;
