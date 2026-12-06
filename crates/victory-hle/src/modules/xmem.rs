@@ -120,12 +120,13 @@ pub fn reserve_low4g_cushion() {
 /// Releases the optional low-4GiB cushion once, for a 32-bit allocation retry.
 fn release_low4g_cushion() -> bool {
     let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = slot.take() else {
+    let Some(at) = *slot else {
         return false;
     };
     // SAFETY: the stored address is our own whole-region reservation.
     let released = unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } != 0;
     if released {
+        *slot = None;
         tracing::info!(
             at = format_args!("{at:#x}"),
             "xmem: released low-4GiB address cushion for a title allocation"
@@ -134,7 +135,7 @@ fn release_low4g_cushion() -> bool {
         tracing::warn!(
             at = format_args!("{at:#x}"),
             error = %std::io::Error::last_os_error(),
-            "xmem: failed to release low-4GiB address cushion"
+            "xmem: failed to release low-4GiB address cushion; keeping it tracked for retry"
         );
     }
     released
