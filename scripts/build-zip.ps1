@@ -169,18 +169,32 @@ try {
     }
 
     Write-Host 'Checking the runtime Agility SDK exports...' -ForegroundColor Yellow
-    # The runtime intentionally writes its selected Agility version to stderr
-    # during startup. Capture native stdout/stderr as files so PowerShell does
-    # not turn that diagnostic line into a NativeCommandError under Stop mode.
-    $inspectStdout = [IO.Path]::GetTempFileName()
-    $inspectStderr = [IO.Path]::GetTempFileName()
-    $inspectExitCode = -1
-    try {
-        & $runtimeExe inspect $runtimeExe --exports 1> $inspectStdout 2> $inspectStderr
-        $inspectExitCode = $LASTEXITCODE
+    # Use .NET process redirection instead of PowerShell's native-command
+    # stderr stream. Windows PowerShell can promote native stderr records to
+    # NativeCommandError when ErrorActionPreference is Stop, even with 2>&1.
+    $inspectInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $inspectInfo.FileName = $runtimeExe
+    $inspectInfo.Arguments = 'inspect "' + $runtimeExe + '" --exports'
+    $inspectInfo.UseShellExecute = $false
+    $inspectInfo.CreateNoWindow = $true
+    $inspectInfo.RedirectStandardOutput = $true
+    $inspectInfo.RedirectStandardError = $true
 
-        $inspectStdoutText = [IO.File]::ReadAllText($inspectStdout)
-        $inspectStderrText = [IO.File]::ReadAllText($inspectStderr)
+    $inspectProcess = New-Object System.Diagnostics.Process
+    $inspectProcess.StartInfo = $inspectInfo
+    try {
+        if (-not $inspectProcess.Start()) {
+            throw 'Could not start the runtime export inspection process.'
+        }
+
+        # Drain both redirected streams concurrently to avoid pipe deadlocks.
+        $inspectStdoutTask = $inspectProcess.StandardOutput.ReadToEndAsync()
+        $inspectStderrTask = $inspectProcess.StandardError.ReadToEndAsync()
+        $inspectProcess.WaitForExit()
+        $inspectExitCode = $inspectProcess.ExitCode
+        $inspectStdoutText = $inspectStdoutTask.GetAwaiter().GetResult()
+        $inspectStderrText = $inspectStderrTask.GetAwaiter().GetResult()
+
         $exportOutput = $inspectStdoutText
         if (-not [string]::IsNullOrWhiteSpace($inspectStderrText)) {
             if (-not [string]::IsNullOrWhiteSpace($exportOutput)) {
@@ -190,7 +204,7 @@ try {
         }
     }
     finally {
-        Remove-Item -LiteralPath $inspectStdout, $inspectStderr -Force -ErrorAction SilentlyContinue
+        $inspectProcess.Dispose()
     }
 
     if ($inspectExitCode -ne 0) {
