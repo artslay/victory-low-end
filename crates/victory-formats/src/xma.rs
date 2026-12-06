@@ -1001,17 +1001,6 @@ impl Decoder {
         true
     }
 
-    /// Flushes the remaining overlap (half a frame per channel) and resets
-    /// the decoder for another independent stream.
-    pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
-        self.reset();
-    }
-
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
         self.tile_header(b)?;
         // Post-processing transform.
