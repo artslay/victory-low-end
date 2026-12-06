@@ -118,6 +118,10 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    // Reserve virtual-only low-4GiB space before the first D3D12 driver
+    // initialization, so an AMD driver cannot crowd out the title's 32-bit
+    // XMem descriptor heap reservation. The cushion is released on demand.
+    victory_hle::modules::xmem::reserve_low4g_cushion();
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
