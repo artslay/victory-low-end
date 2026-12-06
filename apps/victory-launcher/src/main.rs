@@ -1083,10 +1083,45 @@ mod app {
             .env("VICTORY_HOST_MAX_WAVE", "64")
             .env("VICTORY_HOST_MIN_WAVE", "32")
             .env("VICTORY_HOST_RDNA", "1")
-            .env("VICTORY_EMULATE_MESH", "1");
-        let output = command.output().map_err(|error| {
+            .env("VICTORY_EMULATE_MESH", "1")
+            .env("VICTORY_D3D12_BACKGROUND", "0");
+        if let Some(agility) = std::env::var_os("VICTORY_AGILITY") {
+            command.env("VICTORY_AGILITY", agility);
+        }
+        let mut child = command.spawn().map_err(|error| {
             format!("Не удалось запустить offline pipeline warmup: {error}")
         })?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let output = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let stdout = child.stdout.take().map(|mut pipe| {
+                        let mut bytes = Vec::new();
+                        let _ = pipe.read_to_end(&mut bytes);
+                        bytes
+                    }).unwrap_or_default();
+                    let stderr = child.stderr.take().map(|mut pipe| {
+                        let mut bytes = Vec::new();
+                        let _ = pipe.read_to_end(&mut bytes);
+                        bytes
+                    }).unwrap_or_default();
+                    break std::process::Output { status, stdout, stderr };
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Offline pipeline warmup превысил общий лимит 300 секунд; продолжаю запуск с runtime PSO fallback.".to_owned());
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Ошибка ожидания offline pipeline warmup: {error}"));
+                }
+            }
+        };
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let report = stdout.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
