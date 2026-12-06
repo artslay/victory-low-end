@@ -164,22 +164,29 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_held::<T, ()>(this, || ())
+}
+
+/// At the last reference, takes `hold` before freeing the object and drops
+/// its guards only after the allocation is gone. Use this for objects found
+/// by address in a list that another thread may be walking under those locks.
+pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            let held = hold();
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
                 let mut data = private_data();
-                // An object's IDs are contiguous in key order. Seek directly to
-                // them so releases don't visit private data held by other objects.
                 while let Some((&key, _)) = data.range(keys.clone()).next() {
                     data.remove(&key);
                 }
             }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            drop(held);
             0
         }
         Ok(n) => n - 1,
