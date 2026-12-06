@@ -312,6 +312,60 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 
 use victory_formats::xma;
 
+/// The overlap buffer's layout: a tag, the channel count, a byte unused,
+/// each of two channels' last block length, then half a frame per channel,
+/// interleaved.
+const CARRY_TAG: [u8; 4] = *b"VXO1";
+const CARRY_HEADER: usize = 10;
+
+fn carry_bytes(channels: usize) -> usize {
+    CARRY_HEADER + xma::FRAME_SAMPLES / 2 * channels * 2
+}
+
+/// Keeps what `decoder` carries in the context's overlap buffer: whether
+/// it was kept (there is a buffer, and its heap block holds all of it).
+fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
+    let address = context.get(8);
+    let channels = decoder.channels();
+    if address == 0 {
+        return false;
+    }
+    let Some(out) = heap_bytes(address, carry_bytes(channels)) else {
+        return false;
+    };
+    let carry = decoder.carry();
+    out[..4].copy_from_slice(&CARRY_TAG);
+    out[4] = channels as u8;
+    out[5] = 0;
+    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
+    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
+    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
+        pair.copy_from_slice(&s.to_le_bytes());
+    }
+    true
+}
+
+/// A decoder that goes on from what the context's overlap buffer holds, if
+/// a context of the same channels kept it there; the tag is cleared, so a
+/// buffer is gone on from once.
+fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
+    let address = context.get(8);
+    if address == 0 {
+        return None;
+    }
+    let bytes = heap_bytes(address, carry_bytes(channels))?;
+    if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
+        return None;
+    }
+    let carry = xma::Carry {
+        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
+        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
+    };
+    bytes[..4].fill(0);
+    let mut decoder = xma::Decoder::new(channels, rate);
+    decoder.resume(&carry).then_some(decoder)
+}
+
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
@@ -326,6 +380,8 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Reused decode/flush buffer to avoid allocating a new PCM Vec for every frame.
+    scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -424,7 +480,8 @@ impl Xma {
         dump_input(index, context);
         *slot = Some(Voice {
             decoder: None,
-            pcm: VecDeque::new(),
+            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * context.channels()),
+            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * context.channels()),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -558,10 +615,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+            if let Some(decoder) = &mut voice.decoder
+                && !save_carry(context, decoder)
+            {
+                voice.scratch.clear();
+                decoder.flush(&mut voice.scratch);
+                voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -590,13 +649,15 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
+    if voice.decoder.is_none() {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+        let rate = RATES[context.field(1, 27, 2) as usize];
+        voice.decoder = resume_carry(context, channels, rate).or_else(|| Some(xma::Decoder::new(channels, rate)));
+    }
+    let decoder = voice.decoder.as_mut().expect("XMA decoder initialized");
+    voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -617,7 +678,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -625,9 +686,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.scratch.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.scratch[skip..]);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
