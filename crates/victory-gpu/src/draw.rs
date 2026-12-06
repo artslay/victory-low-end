@@ -1095,13 +1095,6 @@ pub(crate) fn take_skipped_by_list() -> u64 {
     SKIPPED_BY_LIST.swap(0, Ordering::Relaxed)
 }
 
-/// Current counter of draws/dispatches/indirects intentionally skipped by the
-/// skip list since [`take_skipped_by_list`].
-#[allow(dead_code)]
-pub(crate) fn skipped_by_list_now() -> u64 {
-    SKIPPED_BY_LIST.load(Ordering::Relaxed)
-}
-
 /// RT structure-builder dispatches skipped because the builder is off.
 pub(crate) fn take_skipped_builder() -> u64 {
     SKIPPED_BUILDER.swap(0, Ordering::Relaxed)
