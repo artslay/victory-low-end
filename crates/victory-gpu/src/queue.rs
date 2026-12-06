@@ -408,9 +408,37 @@ fn drain_held(all: bool) {
                         // between them, so submit their lists together.
                         #[cfg(feature = "diagnostics")]
                         let mut joined_runs = 1u64;
-                        while matches!(held.first(), Some(Held::Run(..))) {
-                            let next = held.remove(0);
-                            if let Held::Run(next_lists, next_order) = next {
+                        loop {
+                            let mut next_run_at = None;
+                            for (index, item) in held.iter().enumerate() {
+                                match item {
+                                    Held::Wait(fence, value) => {
+                                        if !all && crate::fence::completed(*fence as This) < *value {
+                                            break;
+                                        }
+                                    }
+                                    Held::Value(wait) => {
+                                        if !all && !value_met(wait) {
+                                            break;
+                                        }
+                                    }
+                                    Held::Run(..) => {
+                                        next_run_at = Some(index);
+                                        break;
+                                    }
+                                    Held::Signal(..) => break,
+                                }
+                            }
+                            let Some(index) = next_run_at else {
+                                break;
+                            };
+                            // Every item before this run was an already-met
+                            // wait (or a forced wait at Present), so it no
+                            // longer separates the two submissions.
+                            for _ in 0..index {
+                                let _ = held.remove(0);
+                            }
+                            if let Held::Run(next_lists, next_order) = held.remove(0) {
                                 let offset = lists.len();
                                 lists.extend(next_lists);
                                 order.extend(next_order.into_iter().map(|index| index + offset));
