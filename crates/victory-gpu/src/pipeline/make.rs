@@ -763,7 +763,10 @@ fn run_with_frame_budget(
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
+    // This pipeline has a live draw waiting for it. Move it ahead of unasked
+    // requested work if no worker has claimed it yet.
+    bump(p);
     let screen = p.screen && screens_first();
     let raster = !screen && p.graphics.is_some();
     let scene_input = p.shaders.iter().any(|s| s.ambient.is_some() || s.probe.is_some());
