@@ -187,9 +187,17 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     let header = packet(data, index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     let mut number = 0;
+    let packet_end = (index + 1) * PACKET_BITS;
     while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        let bits = if at + LENGTH_BITS as usize <= packet_end
+            && let Some(chunk) = data.get(at >> 3..(at >> 3) + 4)
+        {
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
+        } else {
+            let mut cursor = Cursor { data, pos: at };
+            cursor.bits(LENGTH_BITS)? as usize
+        };
         // The same rule as `read_frame`: a length that does not cover its own
         // field is not a frame. A zero length would never move `at`, so a
         // damaged packet would loop here for good.
@@ -201,15 +209,22 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     }
     let last = number + 1 >= header.frames;
     let mut end = end;
+    let end_packet = end / PACKET_BITS;
     // A frame that ends in a packet where no frame begins (the tail of a frame
     // that crossed packets, then padding) is the last one before the next
     // packet that has frames.
     let ends_in_packet_without_frames =
-        end / PACKET_BITS != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end / PACKET_BITS)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames {
+        end_packet != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end_packet)?.frames == 0;
+    if end.is_multiple_of(PACKET_BITS) || (last && end_packet == index) || ends_in_packet_without_frames {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
-        let mut next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
+        let last_packet = (end - 1) / PACKET_BITS;
+        let skip = if last_packet == index {
+            header.skip
+        } else {
+            packet(data, last_packet)?.skip
+        } as usize;
+        let mut next = last_packet + 1 + skip;
         let mut header = packet(data, next)?;
         while header.frames == 0 {
             next += 1 + header.skip as usize;
