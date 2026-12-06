@@ -34,7 +34,7 @@ pub fn choose() {
         (true, _) => (os_runtime(), "VICTORY_AGILITY=0"),
         (false, None) => (os_runtime(), "no bundled D3D12Core.dll"),
         (false, Some(None)) => (os_runtime(), "bundled D3D12Core.dll has no Agility file version"),
-        (false, Some(Some(620))) => return,
+        (false, Some(Some(620))) => (620, "bundled D3D12Core.dll"),
         (false, Some(Some(version))) => (version, "bundled D3D12Core.dll version"),
     };
 
