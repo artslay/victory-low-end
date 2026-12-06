@@ -4802,6 +4802,11 @@ pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
 
+/// Settles submitted title work before a blocking fence wait.
+pub(crate) fn settle_for_fence() {
+    settle_now(WHY_FENCE);
+}
+
 /// Waits for `fence` to reach `value` (blocking `SetEventOnCompletion(value, NULL)`).
 /// With `@exact_fence_wait=1` and `relay()`, wakes as soon as `fence >= value`
 /// without holding `host.submitted` or draining newer unrelated GPU flights.
