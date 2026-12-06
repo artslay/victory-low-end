@@ -47,6 +47,9 @@ pub(crate) struct Pending {
     /// The worker is synchronizing an unasked graphics PSO's release with
     /// first-use queueing; start() must take QUEUE before returning early.
     releasing: AtomicBool,
+    /// The first frame-budgeted request was dropped while this PSO compiled.
+    /// A second request waits for the result instead of dropping forever.
+    dropped_once: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
 }
@@ -76,11 +79,22 @@ impl Pending {
             used: AtomicBool::new(false),
             prewarmed: AtomicBool::new(false),
             releasing: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
         }
     }
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Compute PSOs and the title's one-shot bake/LUT pixel shaders must not
+    /// lose their only dispatch/draw when the frame wait budget expires.
+    fn lasting(&self) -> bool {
+        self.graphics.is_none()
+            || self.shaders.iter().any(|shader| {
+                shader.stage == "pixel"
+                    && crate::draw::BAKE_PIXEL_SHADERS.contains(&shader.hash.as_str())
+            })
     }
 
     fn make(&self) {
@@ -621,16 +635,33 @@ fn screens_first() -> bool {
 
 /// Pipelines queued and not made yet (queued + currently compiling).
 static WAITING: AtomicU64 = AtomicU64::new(0);
-/// Pipeline jobs completed or rejected since process start.
+/// Internal D3D12 helper PSOs/shaders being compiled outside the title-PSO queue.
+static EXTERNAL_WAITING: AtomicU64 = AtomicU64::new(0);
+/// All pipeline and helper jobs completed or rejected since process start.
 static FINISHED: AtomicU64 = AtomicU64::new(0);
-/// FINISHED when the current non-empty queue burst began.
+/// FINISHED when the current non-empty batch began.
 static BATCH_FROM: AtomicU64 = AtomicU64::new(0);
+/// Library counters when the current batch began; used to distinguish cache loads.
+static BATCH_MADE_FROM: AtomicU64 = AtomicU64::new(0);
+static BATCH_LOADED_FROM: AtomicU64 = AtomicU64::new(0);
+/// Monotonic identity for batches, including bursts completed between presents.
+static BATCH_ID: AtomicU64 = AtomicU64::new(0);
+/// Nonzero when at least one internal/helper compile belongs to this batch.
+static BATCH_EXTERNAL: AtomicU64 = AtomicU64::new(0);
 /// Serializes only the empty -> non-empty transition, not every queued PSO.
 static PROGRESS_LOCK: Mutex<()> = Mutex::new(());
 
-/// Accounts for one newly queued pipeline. A new progress batch begins only
-/// when the queue was empty; compare-exchange handles a worker finishing the
-/// previous batch at the same time without adding a mutex to the normal path.
+fn begin_progress_batch() {
+    BATCH_FROM.store(FINISHED.load(Ordering::Relaxed), Ordering::Relaxed);
+    BATCH_MADE_FROM.store(super::library::MADE.load(Ordering::Relaxed), Ordering::Relaxed);
+    BATCH_LOADED_FROM.store(super::library::LOADED.load(Ordering::Relaxed), Ordering::Relaxed);
+    BATCH_EXTERNAL.store(0, Ordering::Relaxed);
+    BATCH_ID.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Accounts for one newly queued title pipeline. A batch begins only when both
+/// the title queue and helper-compile count were empty; the normal queue path
+/// retains its compare-exchange fast path.
 fn begin_progress_item() -> u64 {
     loop {
         let pending = WAITING.load(Ordering::Relaxed);
@@ -639,7 +670,9 @@ fn begin_progress_item() -> u64 {
             if WAITING.load(Ordering::Relaxed) != 0 {
                 continue;
             }
-            BATCH_FROM.store(FINISHED.load(Ordering::Relaxed), Ordering::Relaxed);
+            if EXTERNAL_WAITING.load(Ordering::Relaxed) == 0 {
+                begin_progress_batch();
+            }
             return WAITING.fetch_add(1, Ordering::Relaxed) + 1;
         }
         if let Ok(next) = WAITING.compare_exchange_weak(
@@ -653,23 +686,111 @@ fn begin_progress_item() -> u64 {
     }
 }
 
-/// Marks one job finished, including a compiler failure that has been
-/// quarantined.
-fn finish_progress_item() -> u64 {
-    FINISHED.fetch_add(1, Ordering::Relaxed);
-    WAITING.fetch_sub(1, Ordering::Relaxed) - 1
+/// Accounts for an internal PSO/shader job that is created outside the regular
+/// title-pipeline worker queue. It participates in the visible batch but does
+/// not affect worker scheduling or frame-wait budgets.
+fn begin_external_progress_item() -> u64 {
+    let _progress = PROGRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if WAITING.load(Ordering::Relaxed) == 0
+        && EXTERNAL_WAITING.load(Ordering::Relaxed) == 0
+    {
+        begin_progress_batch();
+    }
+    BATCH_EXTERNAL.fetch_add(1, Ordering::Relaxed);
+    let external = EXTERNAL_WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+    let pending = WAITING.load(Ordering::Relaxed) + external;
+    PEAK.fetch_max(pending, Ordering::Relaxed);
+    pending
 }
 
-/// The actual queue's current batch: completed, total in this batch, pending.
-/// This matches LARP's made / (made + waiting) semantics; an empty queue is
-/// the boundary between batches.
-pub(crate) fn progress() -> (u64, u64, u64) {
-    let pending = WAITING.load(Ordering::Relaxed);
-    progress_values(
-        FINISHED.load(Ordering::Relaxed),
-        BATCH_FROM.load(Ordering::Relaxed),
+/// Marks one title-queue job finished, including a quarantined compiler failure.
+fn finish_progress_item() -> u64 {
+    FINISHED.fetch_add(1, Ordering::Relaxed);
+    let queue_left = WAITING.fetch_sub(1, Ordering::Relaxed) - 1;
+    queue_left + EXTERNAL_WAITING.load(Ordering::Relaxed)
+}
+
+/// Marks one internal/helper compile finished.
+fn finish_external_progress_item() -> u64 {
+    FINISHED.fetch_add(1, Ordering::Relaxed);
+    let external_left = EXTERNAL_WAITING.fetch_sub(1, Ordering::Relaxed) - 1;
+    external_left + WAITING.load(Ordering::Relaxed)
+}
+
+/// Stable progress snapshot for the top-of-screen banner. A completed batch
+/// remains identifiable until the next batch starts, so work that finishes
+/// between presents can still be displayed on the next frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProgressState {
+    pub batch_id: u64,
+    pub made: u64,
+    pub total: u64,
+    pub pending: u64,
+    pub loading_cached: bool,
+    pub external: bool,
+}
+
+pub(crate) fn progress_state() -> ProgressState {
+    let pending = WAITING.load(Ordering::Relaxed)
+        + EXTERNAL_WAITING.load(Ordering::Relaxed);
+    let finished = FINISHED.load(Ordering::Relaxed);
+    let batch_from = BATCH_FROM.load(Ordering::Relaxed);
+    let (made, total, pending) = progress_values(finished, batch_from, pending);
+    let made_psos = super::library::MADE
+        .load(Ordering::Relaxed)
+        .saturating_sub(BATCH_MADE_FROM.load(Ordering::Relaxed));
+    let loaded_psos = super::library::LOADED
+        .load(Ordering::Relaxed)
+        .saturating_sub(BATCH_LOADED_FROM.load(Ordering::Relaxed));
+    let external = BATCH_EXTERNAL.load(Ordering::Relaxed) != 0;
+    ProgressState {
+        batch_id: BATCH_ID.load(Ordering::Relaxed),
+        made,
+        total,
         pending,
-    )
+        loading_cached: loaded_psos > 0 && made_psos == 0 && !external,
+        external,
+    }
+}
+
+/// The actual queue's current batch, including internal helper compiles.
+pub(crate) fn progress() -> (u64, u64, u64) {
+    let progress = progress_state();
+    (progress.made, progress.total, progress.pending)
+}
+
+/// An RAII marker for internal shaders/PSOs made outside the title-pipeline queue.
+pub(crate) struct ExternalCompileGuard {
+    name: &'static str,
+    started: Instant,
+}
+
+pub(crate) fn external_compile_job(name: &'static str) -> ExternalCompileGuard {
+    let pending = begin_external_progress_item();
+    tracing::info!(
+        job = name,
+        batch = BATCH_ID.load(Ordering::Relaxed),
+        pending,
+        "internal D3D12 shader/pipeline work started"
+    );
+    ExternalCompileGuard { name, started: Instant::now() }
+}
+
+impl Drop for ExternalCompileGuard {
+    fn drop(&mut self) {
+        let pending = finish_external_progress_item();
+        tracing::info!(
+            job = self.name,
+            ms = self.started.elapsed().as_secs_f64() * 1000.0,
+            pending,
+            "internal D3D12 shader/pipeline work finished"
+        );
+        if pending == 0 {
+            drained();
+        } else {
+            super::library::save(false);
+        }
+    }
 }
 
 fn progress_values(finished: u64, batch_from: u64, pending: u64) -> (u64, u64, u64) {
@@ -692,7 +813,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.dropped_once.swap(false, Ordering::Relaxed) {
+            // A previous frame already dropped this draw/dispatch. Do not
+            // keep dropping it forever while the same PSO is still compiling.
+            wait_full(p);
+        } else {
+            wait(p, crate::frame::current());
+            if p.made.get().is_none() {
+                p.dropped_once.store(true, Ordering::Relaxed);
+                if p.lasting() {
+                    // Compute pipelines and the title's one-shot bake/LUT
+                    // pixel shaders feed persistent data; their first use
+                    // must finish even when the frame budget is exhausted.
+                    wait_full(p);
+                    p.dropped_once.store(false, Ordering::Relaxed);
+                }
+            }
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -700,7 +837,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    p.make();
+    if p.made.get().is_none() {
+        let _progress = external_compile_job("synchronous title pipeline (BVH builder)");
+        p.make();
+    }
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -785,6 +925,42 @@ fn run_with_frame_budget(
 }
 
 /// Waits for `p` while frame `frame` has budget left.
+/// Waits without a frame budget for a pipeline whose previous draw was
+/// dropped, or whose compute/bake output would otherwise be permanently lost.
+fn wait_full(p: &Arc<Pending>) {
+    bump(p);
+    let started = Instant::now();
+    let mut warned = Instant::now();
+    let waiting = crate::timeline::span("pipeline: unbudgeted wait for a one-time PSO");
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        held = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitPso, || {
+            done.wait_timeout(held, Duration::from_secs(1))
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        });
+        if warned.elapsed() >= Duration::from_secs(60) {
+            tracing::warn!(
+                shaders = ?p.shaders,
+                key = %p.key,
+                "still waiting for a one-time or previously dropped pipeline"
+            );
+            warned = Instant::now();
+        }
+    }
+    drop(held);
+    waiting.end();
+    let elapsed = started.elapsed();
+    if elapsed >= Duration::from_millis(100) {
+        tracing::info!(
+            ms = elapsed.as_secs_f64() * 1000.0,
+            shaders = ?p.shaders,
+            "pipeline first use waited without the frame budget to preserve a one-time pass"
+        );
+    }
+}
+
 fn wait(p: &Arc<Pending>, frame: u64) {
     // This pipeline has a live draw waiting for it. Move it ahead of unasked
     // requested work if no worker has claimed it yet.
