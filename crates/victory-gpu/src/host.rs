@@ -4801,10 +4801,6 @@ pub(crate) fn settle_now(why: usize) {
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
-#[allow(dead_code)]
-pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
-}
 
 /// Waits for `fence` to reach `value` (blocking `SetEventOnCompletion(value, NULL)`).
 /// With `@exact_fence_wait=1` and `relay()`, wakes as soon as `fence >= value`
@@ -7393,13 +7389,6 @@ impl Host {
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
         self.execute_parts_stamped(lists, order, &[], None);
-    }
-
-    /// [`Host::execute_late`] of parts of submissions in one: another begins
-    /// at each place of `order` in `parts` ([`joins`]).
-    #[allow(dead_code)]
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        self.execute_parts_stamped(lists, order, parts, None);
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
