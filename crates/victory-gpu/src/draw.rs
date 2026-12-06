@@ -3128,7 +3128,11 @@ impl State {
             for &(slot, param) in views {
                 if srv && slot == victory_shader::emit::SLOT_MEMORY {
                     // Ours: the directory of title memory by address.
-                    if let Some(m) = &memory {
+                    let Some(m) = &memory else {
+                        once!("draw: shader requires title-memory directory, but it is unavailable");
+                        return false;
+                    };
+                    {
                         match target {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
@@ -3163,6 +3167,7 @@ impl State {
                             }
                         }
                     }
+                    }
                     continue;
                 }
                 if srv && slot == victory_shader::emit::SLOT_STRIDES {
@@ -3193,7 +3198,10 @@ impl State {
                                 self.emu_cs_flat_binds.push(FlatGfxBind::Srv { param, gpu });
                             }
                         },
-                        None => once!("a shader picks buffers from a view heap that is not set"),
+                        None => {
+                            once!("a shader picks buffers from a view heap that is not set");
+                            return false;
+                        }
                     }
                     continue;
                 }
@@ -3201,8 +3209,14 @@ impl State {
                 let Some(&Root::View(address)) = self.roots_ref(src_compute).get(usize::from(slot))
                 else {
                     once!(slot, "a shader reads a root view the title did not set");
-                    // A table left unset is undefined: a null view.
-                    if tabled && !self.root_srv_table(list, None, param, target, false) {
+                    // A table left unset is undefined: explicitly bind a null
+                    // view. A direct root descriptor cannot be left untouched:
+                    // that would preserve the previous draw's address.
+                    if tabled {
+                        if !self.root_srv_table(list, None, param, target, false) {
+                            return false;
+                        }
+                    } else {
                         return false;
                     }
                     continue;
@@ -3220,7 +3234,8 @@ impl State {
                     continue;
                 }
                 let Some(mut gpu) = root_view(list, address, srv) else {
-                    continue;
+                    once!(slot, "a shader root view is outside live title memory; the draw is dropped");
+                    return false;
                 };
                 if biased {
                     gpu -= u64::from(self.host_word(
