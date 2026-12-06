@@ -1138,8 +1138,10 @@ mod app {
             .env("VICTORY_TITLE_PRIORITIES", "0")
             .env("VICTORY_CARD_AWAKE", "0")
             .env("VICTORY_SHOW_AFTER", "1")
-            .env("VICTORY_CARD_BUFFERS_MIN_KB", "64")
             .env("VICTORY_PORT_CONSTANTS", "0")
+            // Spend the 8 GB card's limited 256 MiB buffer-copy budget on
+            // sizeable shader-written buffers instead of many tiny ones.
+            .env("VICTORY_CARD_BUFFERS_MIN_MB", "1")
             // Move list translation and submission off the title's recording
             // threads. The runtime validates relay/cut prerequisites before
             // it starts these workers and reports a warning if they are absent.
@@ -1211,6 +1213,7 @@ mod app {
                 append_log(state, "Профиль производительности: optimized (scripts/play.ps1, не Safe).");
                 append_log(state, "Renderer workers: VICTORY_THIN=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_RELAY=2.");
                 append_log(state, "Optimizations: JOIN_PARTS=8, UPLOAD_AHEAD=1, PORT_GUARD=1, PORT_JOURNAL=1, CARD_TOUCHED=1, CARD_COMPARE_EVERY=30.");
+                append_log(state, "VRAM buffer policy: shader-written title buffers >=1 MiB are preferred for GPU-side tracking (VICTORY_CARD_BUFFERS_MIN_MB=1).");
                 if use_fsr {
                     append_log(state, &format!("Апскейлер: AMD FidelityFX FSR через host bridge (VICTORY_FSR_PC=1, VICTORY_UPSCALER=7)."));
                     append_log(state, &format!("FSR SDK: {}", fsr_dir.as_ref().expect("validated FSR directory").display()));
