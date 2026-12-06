@@ -413,12 +413,18 @@ fn drain_held(all: bool) {
                             for (index, item) in held.iter().enumerate() {
                                 match item {
                                     Held::Wait(fence, value) => {
-                                        if !all && crate::fence::completed(*fence as This) < *value {
+                                        // Only cross a fence that has actually
+                                        // completed. Do not elide a forced wait.
+                                        if crate::fence::completed(*fence as This) < *value {
                                             break;
                                         }
                                     }
                                     Held::Value(wait) => {
-                                        if !all && !value_met(wait) {
+                                        // value_met may mean a future flight is
+                                        // expected to write it. LARP carries that
+                                        // dependency in after; Victory does not,
+                                        // so merge only when memory already has it.
+                                        if !wait.met() {
                                             break;
                                         }
                                     }
@@ -432,9 +438,9 @@ fn drain_held(all: bool) {
                             let Some(index) = next_run_at else {
                                 break;
                             };
-                            // Every item before this run was an already-met
-                            // wait (or a forced wait at Present), so it no
-                            // longer separates the two submissions.
+                            // Every item before this run was a wait already satisfied in
+                            // memory or by its fence, so it no longer separates
+                            // the two submissions.
                             for _ in 0..index {
                                 let _ = held.remove(0);
                             }
