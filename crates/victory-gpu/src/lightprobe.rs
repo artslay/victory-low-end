@@ -152,6 +152,7 @@ fn pipeline(
     rs: &str,
     entry: windows::core::PCSTR,
 ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let _compile_progress = crate::pipeline::external_compile_job("lightprobe.rs pipeline internal shader/PSO");
     let code = crate::host::compile(&format!("#define {part}\n#define RS \"{rs}\"\n{SOURCE}"), entry, s!("cs_5_1"))?;
     // SAFETY: the root signature is inside the shader; plain creations.
     unsafe {
