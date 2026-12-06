@@ -79,6 +79,19 @@ static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static RECHECK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
+fn opt_release_held() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_OPT_RELEASE_HELD").is_none_or(|value| {
+            let value = value.to_string_lossy();
+            value != "0" && !value.eq_ignore_ascii_case("off")
+        });
+        tracing::info!(on, "perf: non-blocking release_held (VICTORY_OPT_RELEASE_HELD)");
+        on
+    })
+}
+
+#[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -337,7 +350,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
-    let speculative = !all && by == Releaser::Helper;
+    let opt = opt_release_held();
+    let speculative = opt && !all && by == Releaser::Helper;
     let mut one = if speculative {
         // If another caller is already draining, let it do another pass
         // after this speculative request instead of blocking the frame helper.
@@ -356,7 +370,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         RECHECK.store(false, Ordering::SeqCst);
         drain_held(all);
         drop(one);
-        if !RECHECK.load(Ordering::SeqCst) {
+        if !opt || !RECHECK.load(Ordering::SeqCst) {
             break;
         }
         one = match RELEASING.try_lock() {
@@ -585,12 +599,29 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
+    {
+        let mut held_releasing = false;
+        let count = object::release_boxed_held::<Queue, _>(this, || {
+            // The final release must remove the queue while holding the same
+            // locks used by release_held, before its allocation is freed.
+            let one = lock(&RELEASING);
+            held_releasing = true;
+            let mut waiting = lock(&WAITING);
+            waiting.retain(|&q| q != this as usize);
+            (one, waiting)
+        });
+        // A speculative helper may have requested another pass while this
+        // queue was being removed from WAITING.
+        if held_releasing && RECHECK.load(Ordering::SeqCst) {
+            release_held(false, Releaser::Queue);
+        }
+        count
     }
-    left
+    #[cfg(not(windows))]
+    {
+        object::release_boxed::<Queue>(this)
+    }
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
