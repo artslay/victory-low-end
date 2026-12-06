@@ -99,7 +99,22 @@ impl Cursor<'_> {
         Some(bit as u32)
     }
 
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        let in_packet = self.pos % PACKET_BITS;
+        if n <= 24
+            && in_packet > 0
+            && in_packet + n as usize <= PACKET_BITS
+            && let Some(chunk) = self.data.get((self.pos >> 3)..(self.pos >> 3) + 4)
+        {
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let shift = self.pos & 7;
+            self.pos += n as usize;
+            return Some((raw << shift) >> (32 - n));
+        }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
@@ -126,13 +141,29 @@ impl Cursor<'_> {
 
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
-pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+/// Metadata returned by read_frame_into.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMeta {
+    pub bits: usize,
+    /// Bit offset in the buffer where it starts, and where the next frame
+    /// starts (None when the buffer has no further frame).
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    let need = bits.div_ceil(8);
+    // Vec::reserve is relative to len, not current capacity: reserve the
+    // full required length after clearing so the buffer is always large enough.
+    if out.capacity() < need {
+        out.reserve(need);
+    }
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -171,11 +202,18 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
+    Some(FrameMeta { bits, start, next })
+}
+
+/// Reads one frame into an owned vector, for callers that do not reuse a buffer.
+pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
     Some(Frame {
         data: out,
-        bits,
-        start,
-        next,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
     })
 }
 
