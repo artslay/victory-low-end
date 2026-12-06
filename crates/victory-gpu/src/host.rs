@@ -3712,6 +3712,69 @@ fn late_writes() -> bool {
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// A borrowed view of a declaration. Multi-flight landing uses this to avoid
+/// cloning each flight's range vector just to aggregate it for copy-back.
+type DeclaredRef<'a> = (
+    &'a std::sync::Arc<crate::shadow::Shadow>,
+    &'a [(usize, usize)],
+);
+
+/// Merges only new ranges. The common all-duplicate path keeps a borrowed
+/// slice; it allocates an owned vector only when a new range must be added.
+fn merge_release_ranges(
+    into: &mut std::borrow::Cow<'_, [(usize, usize)]>,
+    ranges: &[(usize, usize)],
+    mut duplicate: impl FnMut((usize, usize)),
+) {
+    for &range in ranges {
+        if into.contains(&range) {
+            duplicate(range);
+        } else {
+            into.to_mut().push(range);
+        }
+    }
+}
+
+fn declared_refs(back: &[Declared]) -> Vec<DeclaredRef<'_>> {
+    back.iter()
+        .map(|(shadow, ranges)| (shadow, ranges.as_slice()))
+        .collect()
+}
+
+#[cfg(test)]
+mod release_range_tests {
+    use super::merge_release_ranges;
+    use std::borrow::Cow;
+
+    #[test]
+    fn duplicate_ranges_keep_the_borrowed_slice() {
+        let back = [(4, 8), (12, 16)];
+        let closed = [(4, 8), (12, 16)];
+        let mut merged = Cow::Borrowed(&back[..]);
+        let mut duplicates = Vec::new();
+
+        merge_release_ranges(&mut merged, &closed, |range| duplicates.push(range));
+
+        assert!(matches!(merged, Cow::Borrowed(_)));
+        assert_eq!(&*merged, &back);
+        assert_eq!(duplicates, closed);
+    }
+
+    #[test]
+    fn new_ranges_clone_only_when_the_merge_is_needed() {
+        let back = [(4, 8), (12, 16)];
+        let closed = [(4, 8), (20, 24)];
+        let mut merged = Cow::Borrowed(&back[..]);
+        let mut duplicates = Vec::new();
+
+        merge_release_ranges(&mut merged, &closed, |range| duplicates.push(range));
+
+        assert!(matches!(merged, Cow::Owned(_)));
+        assert_eq!(&*merged, &[(4, 8), (12, 16), (20, 24)]);
+        assert_eq!(duplicates, [(4, 8)]);
+    }
+}
+
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
@@ -5029,9 +5092,9 @@ struct RelayBack {
     found: Option<Vec<Vec<(usize, usize)>>>,
 }
 
-fn relay_hand_back(back: &[Declared]) -> RelayBack {
+fn relay_hand_back(back: &[DeclaredRef<'_>]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for (shadow, declared) in back {
+    for &(shadow, declared) in back {
         if shadow.carded() {
             continue;
         }
@@ -5053,7 +5116,11 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        work.extend(
+            spans
+                .into_iter()
+                .map(|(from, to)| (std::sync::Arc::clone(shadow), from, to)),
+        );
     }
     RelayBack { work, found: None }
 }
@@ -5577,16 +5644,16 @@ fn read_backs_non_texture(deferred: &Deferred) {
 
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared]) {
+fn hand_back(back: &[DeclaredRef<'_>]) {
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        for (shadow, declared) in back {
+        for &(shadow, declared) in back {
             if shadow.carded() {
                 continue;
             }
-            let mut sorted = declared.clone();
+            let mut sorted = declared.to_vec();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for (from, to) in sorted {
@@ -5595,7 +5662,7 @@ fn hand_back(back: &[Declared]) {
                     _ => spans.push((from, to)),
                 }
             }
-            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+            work.extend(spans.into_iter().map(|(from, to)| (std::sync::Arc::clone(shadow), from, to)));
         }
         #[cfg(feature = "diagnostics")]
         let scanning = std::time::Instant::now();
@@ -5608,12 +5675,12 @@ fn hand_back(back: &[Declared]) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
         }
-        for (shadow, declared) in back {
+        for &(shadow, declared) in back {
             shadow.copy_back_done(declared);
         }
         return;
     }
-    for (shadow, declared) in back {
+    for &(shadow, declared) in back {
         if shadow.carded() {
             // Done before (`Host::card_back`).
             shadow.copy_back_done(declared);
@@ -5625,7 +5692,7 @@ fn hand_back(back: &[Declared]) {
         // MB shaders wrote. Only ranges that overlap or touch are
         // joined: what lies between two was not given to shaders (the
         // snapshot does not hold it).
-        let mut sorted = declared.clone();
+        let mut sorted = declared.to_vec();
         sorted.sort_unstable();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for (from, to) in sorted {
@@ -7030,16 +7097,23 @@ impl Host {
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
-                let mut back: Vec<Declared> = Vec::new();
+                let mut back: Vec<(
+                    &std::sync::Arc<crate::shadow::Shadow>,
+                    std::borrow::Cow<'_, [(usize, usize)]>,
+                )> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => all.extend_from_slice(ranges),
-                            None => back.push((shadow.clone(), ranges.clone())),
+                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(*s, shadow)) {
+                            Some((_, all)) => merge_release_ranges(all, ranges, |_| {}),
+                            None => back.push((shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))),
                         }
                     }
                 }
-                let mut hand_back = relay_hand_back(&back);
+                let back_refs: Vec<DeclaredRef<'_>> = back
+                    .iter()
+                    .map(|(shadow, ranges)| (*shadow, ranges.as_ref()))
+                    .collect();
+                let mut hand_back = relay_hand_back(&back_refs);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
                     if crate::land::on() {
@@ -7721,7 +7795,10 @@ impl Host {
                 submitting(3, flights);
                 let copying = std::time::Instant::now();
                 let mut seen = std::collections::HashSet::new();
-                let mut back: Vec<Declared> = Vec::new();
+                let mut back: Vec<(
+                    &std::sync::Arc<crate::shadow::Shadow>,
+                    std::borrow::Cow<'_, [(usize, usize)]>,
+                )> = Vec::new();
                 for item in &items {
                     let Late::Run(flight) = item else {
                         continue;
@@ -7730,19 +7807,17 @@ impl Host {
                         self.card_back(card, submitted, &mut seen);
                     }
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
+                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(*s, shadow)) {
+                            Some((_, all)) => merge_release_ranges(all, ranges, |_| {}),
+                            None => back.push((shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))),
                         }
                     }
                 }
-                hand_back(&back);
+                let back_refs: Vec<DeclaredRef<'_>> = back
+                    .iter()
+                    .map(|(shadow, ranges)| (*shadow, ranges.as_ref()))
+                    .collect();
+                hand_back(&back_refs);
                 let flights_ref: Vec<&Flight> = items
                     .iter()
                     .filter_map(|i| match i {
@@ -8485,7 +8560,8 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
         let back = crate::picked::with(declared, &picked.written);
-        hand_back(&back);
+        let back_refs = declared_refs(&back);
+        hand_back(&back_refs);
         if let Some(card) = card {
             self.card_done(card);
         }
