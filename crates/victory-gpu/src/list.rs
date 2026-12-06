@@ -280,27 +280,29 @@ fn spare_state() -> crate::draw::State {
     }
 }
 
-/// Returns completed states to the bounded pool with one lock per batch.
-/// Oversized states are dropped so a single unusual frame cannot pin
-/// unbounded system RAM.
+/// Clears a completed state before its host list is recycled, retaining
+/// only entries that fit the bounded pool.
 #[cfg(windows)]
-fn give_states(states: Vec<crate::draw::State>) {
-    if !crate::draw::state_pool_on() || states.is_empty() {
-        return;
+fn prepare_state(
+    mut state: crate::draw::State,
+    enabled: bool,
+) -> Option<(crate::draw::State, usize)> {
+    if !enabled {
+        return None;
     }
-    let mut ready = Vec::with_capacity(states.len());
-    for mut state in states {
-        state.clear_for_pool();
-        let bytes = state.pool_bytes();
-        if bytes != 0 && bytes <= STATE_POOL_MAX.1 {
-            ready.push((state, bytes));
-        }
-    }
-    if ready.is_empty() {
+    state.clear_for_pool();
+    let bytes = state.pool_bytes();
+    (bytes != 0 && bytes <= STATE_POOL_MAX.1).then_some((state, bytes))
+}
+
+/// Returns already-cleared states to the bounded pool with one lock per batch.
+#[cfg(windows)]
+fn give_states(states: Vec<(crate::draw::State, usize)>) {
+    if states.is_empty() {
         return;
     }
     let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    for (state, bytes) in ready {
+    for (state, bytes) in states {
         if spare.0.len() >= STATE_POOL_MAX.0
             || spare.1.saturating_add(bytes) > STATE_POOL_MAX.1
         {
@@ -407,10 +409,15 @@ fn closed_list() -> Option<crate::host::HostList> {
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let state_pool = crate::draw::state_pool_on();
     let mut states = Vec::with_capacity(lists.len());
     if !pools() {
         for Detached { _uploads, _state, .. } in lists {
-            states.push(_state);
+            if let Some(state) = _state
+                && let Some(state) = prepare_state(state, state_pool)
+            {
+                states.push(state);
+            }
             drop(_uploads);
         }
         give_states(states);
@@ -425,7 +432,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     };
     let mut to_idle = Vec::with_capacity(lists.len());
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        states.push(_state);
+        if let Some(state) = _state
+            && let Some(state) = prepare_state(state, state_pool)
+        {
+            // Clear draw-state resource references before parking the host list,
+            // matching the original release order.
+            states.push(state);
+        }
         drop(_uploads);
         if !ran.contains(&i) || idle_count >= idle_most() {
             if !ran.contains(&i) {
