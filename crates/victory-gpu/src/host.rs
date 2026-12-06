@@ -1347,6 +1347,8 @@ fn create() -> windows::core::Result<Host> {
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
         // An experiment: while those threads ran, the same shot took
+        let amd = crate::indirect::amd(&device);
+        victory_shader::emit::set_host_amd(amd);
         // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
@@ -1374,7 +1376,6 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
         let mut opt7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
@@ -1403,6 +1404,8 @@ fn create() -> windows::core::Result<Host> {
             mesh_supported,
             emulate_mesh = !mesh_supported,
             barycentrics_supported,
+            amd,
+            amd_heap_first_lane = victory_shader::emit::heap_first_lane(),
             conservative_raster_tier = conservative_raster_tier(&device),
             "host GPU feature targets"
         );
