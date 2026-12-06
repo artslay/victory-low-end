@@ -1823,6 +1823,9 @@ pub(crate) struct HostList {
     title_epoch: std::sync::atomic::AtomicU64,
     /// Unique identifier for the current recording of this list (bumped on `forget`).
     use_id: std::sync::atomic::AtomicU64,
+    /// Whether this recording has been opened since its last `forget()`.
+    /// A parked list is already clean, so its next reset need not clear it again.
+    dirty: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -6018,6 +6021,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 use_id: std::sync::atomic::AtomicU64::new(next_epoch()),
+                dirty: std::sync::atomic::AtomicBool::new(true),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -8774,6 +8778,18 @@ impl Host {
     }
 }
 
+fn opt_list_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_OPT_LIST_REUSE").is_none_or(|value| {
+            let value = value.to_string_lossy();
+            value != "0" && !value.eq_ignore_ascii_case("off")
+        });
+        tracing::info!(on, "perf: skip redundant HostList forget (VICTORY_OPT_LIST_REUSE)");
+        on
+    })
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -8983,7 +8999,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
-        self.forget();
+        if !opt_list_reuse() || self.dirty.swap(false, Ordering::Relaxed) {
+            self.forget();
+        }
         // Its prelude's allocator: the prelude ran with its last submission
         // (with the pool let go here; without it reset when next recorded).
         if allocator_pool() {
@@ -8997,6 +9015,7 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.dirty.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -9009,7 +9028,9 @@ impl HostList {
         if !allocator_pool() {
             return false;
         }
-        self.forget();
+        if !opt_list_reuse() || self.dirty.swap(false, Ordering::Relaxed) {
+            self.forget();
+        }
         for slot in [&self.allocator, &self.prelude_allocator] {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -9035,6 +9056,7 @@ impl HostList {
 
     /// What a reset lets go of the list's recording, not its D3D12 objects.
     fn forget(&self) {
+        self.dirty.store(false, Ordering::Relaxed);
         self.use_id.store(next_epoch(), Ordering::Relaxed);
         self.title_written_epoch();
         self.changed_something();
