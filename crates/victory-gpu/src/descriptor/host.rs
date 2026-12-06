@@ -250,8 +250,8 @@ pub(crate) struct HostHeap {
     /// can then skip locking every dynamic slot when discarded ranges return.
     dynamic_kept: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset), packed as one bit per slot.
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
