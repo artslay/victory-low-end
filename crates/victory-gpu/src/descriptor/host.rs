@@ -246,6 +246,9 @@ pub(crate) struct HostHeap {
     /// letting single-owner dynamic slots (`index >= count`) skip the per-slot
     /// mutex lock and COM AddRef/Release under `@views_fast_key=1` (Hydra PR #23).
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// Set once a dynamic descriptor slot has held a resource. Empty heaps
+    /// can then skip locking every dynamic slot when discarded ranges return.
+    dynamic_kept: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2184,6 +2187,7 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3465,10 +3469,12 @@ impl HostHeap {
                             null_view(self.cpu(index));
                         }
                     }
-                    resources = self.kept[first as usize..first as usize + count as usize]
-                        .iter()
-                        .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
-                        .collect();
+                    if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
+                        resources = self.kept[first as usize..first as usize + count as usize]
+                            .iter()
+                            .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+                            .collect();
+                    }
                 }
                 self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
                 self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -3524,11 +3530,13 @@ impl HostHeap {
                                 null_view(self.cpu(index));
                             }
                         }
-                        resources.extend(
-                            self.kept[first as usize..first as usize + count as usize]
-                                .iter()
-                                .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take()),
-                        );
+                        if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
+                            resources.extend(
+                                self.kept[first as usize..first as usize + count as usize]
+                                    .iter()
+                                    .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take()),
+                            );
+                        }
                     }
                     given_total += given;
                     slots.fill(false);
@@ -3845,6 +3853,9 @@ impl HostHeap {
         let Some(slot) = self.kept.get(idx) else {
             return;
         };
+        if index >= self.count && resource.is_some() {
+            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+        }
         let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
         if views_fast_key_on() && index >= self.count && self.kept_raw[idx].load(Relaxed) == raw {
             return;
@@ -3875,6 +3886,9 @@ impl HostHeap {
         let Some(slot) = self.kept.get(idx) else {
             return;
         };
+        if index >= self.count && resource.is_some() {
+            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+        }
         let raw = resource.map_or(0, |r| r.as_raw() as usize);
         if index >= self.count && self.kept_raw[idx].load(Relaxed) == raw {
             return;
