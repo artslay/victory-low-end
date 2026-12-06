@@ -291,7 +291,6 @@ mod app {
         warm_child: Option<Child>,
         warm_log_reader: Option<File>,
         warm_log_pending: Vec<u8>,
-        warm_log_path: Option<PathBuf>,
         warm_resume: bool,
         shader_child: Option<Child>,
         shader_log_reader: Option<File>,
@@ -1045,7 +1044,7 @@ mod app {
         // The warm command launches its own worker processes. Kill the whole
         // tree when the launcher closes, not only the parent process.
         let _ = Command::new("taskkill.exe")
-            .args(["/PID", &pid, "/T", "/F"])
+            .args(["/PID", pid.as_str(), "/T", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         let _ = child.kill();
@@ -1221,7 +1220,6 @@ mod app {
                     state.warm_child = Some(child);
                     state.warm_log_reader = Some(reader);
                     state.warm_log_pending.clear();
-                    state.warm_log_path = Some(log_path.clone());
                     set_shader_progress(state, true);
                     set_text(state.status, &format!("Предварительная компиляция pipeline (PID {pid})"));
                     append_log(state, "До запуска игры компилирую все ранее сохранённые title pipelines.");
@@ -1543,7 +1541,11 @@ mod app {
             Some(child) => match child.try_wait() {
                 Ok(Some(status)) => Some(Ok(status.code().unwrap_or(-1))),
                 Ok(None) => None,
-                Err(error) => Some(Err(error.to_string())),
+                Err(error) => {
+                    let message = error.to_string();
+                    kill_process_tree(child);
+                    Some(Err(message))
+                }
             },
             None => None,
         };
@@ -1552,7 +1554,6 @@ mod app {
             state.warm_log_reader = None;
             state.warm_log_pending.clear();
             state.warm_child = None;
-            state.warm_log_path = None;
             set_shader_progress(state, false);
             unsafe {
                 EnableWindow(state.precompile_button, 1);
@@ -1662,7 +1663,7 @@ mod app {
             progress: std::ptr::null_mut(), log: std::ptr::null_mut(),
             root, settings_path, settings_ready: false, settings_dirty: false,
             child: None, warm_child: None, warm_log_reader: None,
-            warm_log_pending: Vec::new(), warm_log_path: None, warm_resume: false,
+            warm_log_pending: Vec::new(), warm_resume: false,
             shader_child: None, shader_log_reader: None, shader_log_pending: Vec::new(),
             watchdog_pressure_samples: 0, watchdog_triggered: false,
         };
