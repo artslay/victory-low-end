@@ -4953,7 +4953,6 @@ mod tests {
 
     #[test]
     fn flow_and_warp_shaders_compile() {
-        let _compile_progress = crate::pipeline::external_compile_job("igpu_fg.rs flow_and_warp_shaders_compile internal shader/PSO");
         let cases: &[(&str, &str, PCSTR, PCSTR, PCSTR)] = &[
             ("orig_flow_vs", FLOW_HLSL, s!("igpu_flow"), s!("vs"), s!("vs_5_1")),
             ("orig_flow_ps", FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), s!("ps_5_1")),
