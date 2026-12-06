@@ -189,6 +189,11 @@ fn null_kind_for(view: &View) -> u8 {
     }
 }
 
+const KEPT_STRIPES: usize = 64;
+
+#[repr(align(64))]
+struct KeptStripe(Mutex<std::collections::HashMap<u32, ID3D12Resource>>);
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -233,15 +238,10 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
-    /// The host resource each slot views, held while the slot does: shaders
-    /// index heaps directly, so a slot the title has not rewritten since it
-    /// released the resource may still be read, and a freed host resource
-    /// read there is a GPU page fault (the console reads stale memory).
-    ///
-    /// A lock for each slot: one for the heap was what the recording threads
-    /// waited for most (5.6 % of their time, profile waits-1: each descriptor
-    /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Host resources retained while their descriptors may still be read by
+    /// in-flight shaders. Stored sparsely across cache-line-aligned stripes,
+    /// avoiding one mutex (and one Option) for every slot in a large heap.
+    kept: Box<[KeptStripe]>,
     /// Lock-free mirror of each slot's raw COM pointer (updated under `kept[i]`),
     /// letting single-owner dynamic slots (`index >= count`) skip the per-slot
     /// mutex lock and COM AddRef/Release under `@views_fast_key=1` (Hydra PR #23).
@@ -2267,7 +2267,13 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: if sampler {
+                Box::new([])
+            } else {
+                (0..KEPT_STRIPES)
+                    .map(|_| KeptStripe(Mutex::new(std::collections::HashMap::new())))
+                    .collect()
+            },
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             kept_bits: (0..(extra as usize).div_ceil(64))
@@ -3968,10 +3974,10 @@ impl HostHeap {
                 remaining &= remaining - 1;
                 let relative = (word_index << 6) | bit;
                 let index = self.count as usize + relative;
-                if let Some(slot) = self.kept.get(index) {
-                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(stripe) = self.kept_stripe(index as u32) {
+                    let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
                     self.kept_raw[index].store(0, Relaxed);
-                    if let Some(resource) = slot.take() {
+                    if let Some(resource) = map.remove(&(index as u32)) {
                         resources.push(resource);
                     }
                 }
@@ -3980,12 +3986,24 @@ impl HostHeap {
         resources
     }
 
+    /// The cache-line-aligned stripe protecting slot `index`.
+    #[inline]
+    fn kept_stripe(&self, index: u32) -> Option<&KeptStripe> {
+        (!self.kept.is_empty()).then(|| &self.kept[(index as usize) & (KEPT_STRIPES - 1)])
+    }
+
+    /// What slot `index` views, cloning only when a caller needs ownership.
+    fn kept_resource(&self, index: u32) -> Option<ID3D12Resource> {
+        let stripe = self.kept_stripe(index)?;
+        stripe.0.lock().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::core::Interface;
         let idx = index as usize;
-        let Some(slot) = self.kept.get(idx) else {
+        let Some(stripe) = self.kept_stripe(index) else {
             return;
         };
         if index >= self.count && resource.is_some() {
@@ -3997,15 +4015,17 @@ impl HostHeap {
             return;
         }
         let old = {
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&index).map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 self.kept_raw[idx].store(raw, Relaxed);
                 self.set_kept_bit(index, present);
                 return;
             }
             self.kept_raw[idx].store(raw, Relaxed);
-            let old = std::mem::replace(&mut *slot, resource);
+            let old = match resource {
+                Some(resource) => map.insert(index, resource),
+                None => map.remove(&index),
+            };
             self.set_kept_bit(index, present);
             old
         };
@@ -4022,7 +4042,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::core::Interface;
         let idx = index as usize;
-        let Some(slot) = self.kept.get(idx) else {
+        let Some(stripe) = self.kept_stripe(index) else {
             return;
         };
         if index >= self.count && resource.is_some() {
@@ -4034,14 +4054,17 @@ impl HostHeap {
             return;
         }
         let old = {
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().map(|r| r.as_raw() as usize).unwrap_or(0) == raw {
+            let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&index).map(|r| r.as_raw() as usize).unwrap_or(0) == raw {
                 self.kept_raw[idx].store(raw, Relaxed);
                 self.set_kept_bit(index, present);
                 return;
             }
             self.kept_raw[idx].store(raw, Relaxed);
-            let old = std::mem::replace(&mut *slot, resource.cloned());
+            let old = match resource {
+                Some(resource) => map.insert(index, resource.clone()),
+                None => map.remove(&index),
+            };
             self.set_kept_bit(index, present);
             old
         };
@@ -4052,7 +4075,7 @@ impl HostHeap {
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept_resource(index)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
