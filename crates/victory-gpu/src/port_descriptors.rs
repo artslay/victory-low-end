@@ -62,7 +62,15 @@ pub struct Marks {
     chunks: AtomicPtr<AtomicU8>,
 }
 
-const _: () = assert!(size_of::<Marks>() == 32);
+const _: () = {
+    assert!(size_of::<Marks>() == 32);
+    assert!(std::mem::align_of::<Marks>() == 8);
+    // descriptor_sites' x64 stubs address these fields by fixed offsets.
+    assert!(std::mem::offset_of!(Marks, start) == 0);
+    assert!(std::mem::offset_of!(Marks, len) == 8);
+    assert!(std::mem::offset_of!(Marks, slots) == 16);
+    assert!(std::mem::offset_of!(Marks, chunks) == 24);
+};
 
 pub static MARKS: Marks = Marks {
     start: AtomicU64::new(0),
