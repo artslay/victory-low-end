@@ -247,8 +247,11 @@ pub(crate) struct HostHeap {
     /// mutex lock and COM AddRef/Release under `@views_fast_key=1` (Hydra PR #23).
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Set once a dynamic descriptor slot has held a resource. Empty heaps
-    /// can then skip locking every dynamic slot when discarded ranges return.
+    /// can then skip all work when discarded ranges return.
     dynamic_kept: std::sync::atomic::AtomicBool,
+    /// Per-dynamic-slot occupancy, so release scans only resources that are
+    /// actually kept instead of locking every slot in a returned range.
+    kept_bits: Box<[std::sync::atomic::AtomicU64]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as one bit per slot.
     next: Mutex<(u32, Vec<u64>)>,
@@ -2267,6 +2270,9 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             dynamic_kept: std::sync::atomic::AtomicBool::new(false),
+            kept_bits: (0..(extra as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             next: Mutex::new((0, {
                 let slots = extra as usize;
                 let words = slots.div_ceil(64);
@@ -3549,10 +3555,7 @@ impl HostHeap {
                         }
                     }
                     if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
-                        resources = self.kept[first as usize..first as usize + count as usize]
-                            .iter()
-                            .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
-                            .collect();
+                        resources = self.take_kept_dynamic(start, end);
                     }
                 }
                 self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -3610,11 +3613,7 @@ impl HostHeap {
                             }
                         }
                         if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
-                            resources.extend(
-                                self.kept[first as usize..first as usize + count as usize]
-                                    .iter()
-                                    .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take()),
-                            );
+                            resources.extend(self.take_kept_dynamic(start, end));
                         }
                     }
                     given_total += given;
@@ -3923,6 +3922,64 @@ impl HostHeap {
         }
     }
 
+    /// Updates the occupancy mirror for a dynamic descriptor slot.
+    #[inline]
+    fn set_kept_bit(&self, index: u32, present: bool) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let Some(at) = index.checked_sub(self.count).filter(|&at| at < self.dynamic) else {
+            return;
+        };
+        let Some(word) = self.kept_bits.get((at as usize) >> 6) else {
+            return;
+        };
+        let bit = 1u64 << (at & 63);
+        if present {
+            word.fetch_or(bit, Release);
+        } else {
+            word.fetch_and(!bit, Relaxed);
+        }
+    }
+
+    /// Takes retained resources in the dynamic range [first, end), using the
+    /// occupancy bitmap to avoid per-slot locks for empty descriptor slots.
+    fn take_kept_dynamic(&self, first: usize, end: usize) -> Vec<ID3D12Resource> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let mut resources = Vec::new();
+        if first >= end {
+            return resources;
+        }
+        let first_word = first >> 6;
+        let last_word = (end - 1) >> 6;
+        for word_index in first_word..=last_word {
+            let lo = if word_index == first_word { first & 63 } else { 0 };
+            let hi = if word_index == last_word { ((end - 1) & 63) + 1 } else { 64 };
+            let width = hi - lo;
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << width) - 1) << lo
+            };
+            let Some(word) = self.kept_bits.get(word_index) else {
+                continue;
+            };
+            let mut remaining = word.fetch_and(!mask, Acquire) & mask;
+            while remaining != 0 {
+                let bit = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let relative = (word_index << 6) | bit;
+                let index = self.count as usize + relative;
+                if let Some(slot) = self.kept.get(index) {
+                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    self.kept_raw[index].store(0, Relaxed);
+                    if let Some(resource) = slot.take() {
+                        resources.push(resource);
+                    }
+                }
+            }
+        }
+        resources
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3934,6 +3991,7 @@ impl HostHeap {
         if index >= self.count && resource.is_some() {
             self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
         }
+        let present = resource.is_some();
         let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
         if views_fast_key_on() && index >= self.count && self.kept_raw[idx].load(Relaxed) == raw {
             return;
@@ -3943,10 +4001,13 @@ impl HostHeap {
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 self.kept_raw[idx].store(raw, Relaxed);
+                self.set_kept_bit(index, present);
                 return;
             }
             self.kept_raw[idx].store(raw, Relaxed);
-            std::mem::replace(&mut *slot, resource)
+            let old = std::mem::replace(&mut *slot, resource);
+            self.set_kept_bit(index, present);
+            old
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -3967,6 +4028,7 @@ impl HostHeap {
         if index >= self.count && resource.is_some() {
             self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
         }
+        let present = resource.is_some();
         let raw = resource.map_or(0, |r| r.as_raw() as usize);
         if index >= self.count && self.kept_raw[idx].load(Relaxed) == raw {
             return;
@@ -3975,10 +4037,13 @@ impl HostHeap {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map(|r| r.as_raw() as usize).unwrap_or(0) == raw {
                 self.kept_raw[idx].store(raw, Relaxed);
+                self.set_kept_bit(index, present);
                 return;
             }
             self.kept_raw[idx].store(raw, Relaxed);
-            std::mem::replace(&mut *slot, resource.cloned())
+            let old = std::mem::replace(&mut *slot, resource.cloned());
+            self.set_kept_bit(index, present);
+            old
         };
         if let Some(old) = old {
             crate::host::retire_resource(old);
