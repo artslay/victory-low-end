@@ -1731,7 +1731,20 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let effect = effects[*f as usize];
+                // A constant legacy cbuffer row is stable, but a dynamic row
+                // can read different title data after a store. Do not merge
+                // or hoist such calls as if they were pure constants.
+                if effect == Effect::Pure
+                    && self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
+                    && args.get(2).is_none_or(|&row| self.int_k(row).is_none())
+                {
+                    Effect::Reads
+                } else {
+                    effect
+                }
+            },
         }
     }
 
@@ -3057,6 +3070,35 @@ mod tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    #[test]
+    fn dynamic_legacy_cbuffer_rows_are_reads_not_pure() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let cbuffer_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(cbuffer_ty);
+        let cbuffer = m.function(
+            "dx.op.cbufferLoadLegacy.i32",
+            cbuffer_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let block = m.new_block();
+        let (opcode, handle, row) = (m.i32(59), m.i32(0), m.i32(7));
+        let constant = m.call(block, cbuffer, vec![opcode, handle, row]);
+        let next_row = m.bin(block, Bin::Add, row, m.i32(1));
+        let dynamic = m.call(block, cbuffer, vec![opcode, handle, next_row]);
+
+        let effects = m.effects();
+        let V::Inst(constant) = constant else { panic!("constant call must be an instruction") };
+        let V::Inst(dynamic) = dynamic else { panic!("dynamic call must be an instruction") };
+        assert_eq!(m.class(&effects, constant, false), Effect::Pure);
+        assert_eq!(m.class(&effects, dynamic, false), Effect::Reads);
     }
 
     #[test]
